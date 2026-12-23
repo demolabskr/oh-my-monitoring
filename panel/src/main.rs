@@ -473,7 +473,7 @@ fn respond(
     bind: &str,
     data: Option<&Path>,
     request: &str,
-) -> (&'static str, &'static str, String) {
+) -> (&'static str, &'static str, Vec<u8>) {
     const TEXT: &str = "text/plain; charset=utf-8";
     const JSON: &str = "application/json";
     let mut lines = request.lines();
@@ -485,7 +485,7 @@ fn respond(
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map(|(_, v)| v.trim());
     if host != Some(bind) {
-        return ("403 Forbidden", TEXT, format!("http://{bind} 로 접속하세요.\n"));
+        return ("403 Forbidden", TEXT, format!("http://{bind} 로 접속하세요.\n").into());
     }
     if method != "GET" {
         return ("405 Method Not Allowed", TEXT, "GET만 받습니다.\n".into());
@@ -493,14 +493,18 @@ fn respond(
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match path {
         "/" => ("200 OK", "text/html; charset=utf-8", PAGE.into()),
+        "/manifest.webmanifest" => ("200 OK", "application/manifest+json", include_bytes!("app/manifest.json").into()),
+        "/favicon.svg" => ("200 OK", "image/svg+xml", include_bytes!("app/favicon.svg").into()),
+        "/icon.svg" => ("200 OK", "image/svg+xml", include_bytes!("app/icon.svg").into()),
+        "/icon-512.png" => ("200 OK", "image/png", include_bytes!("app/icon-512.png").into()),
         "/api/state" => {
             let hub = lock(state);
             let servers: Vec<Value> =
                 hub.servers.iter().map(|(h, s)| Hub::server_json(h, &s.state)).collect();
             let body = json!({ "layout": hub.layout_json(), "servers": servers });
-            ("200 OK", JSON, body.to_string())
+            ("200 OK", JSON, body.to_string().into())
         }
-        "/api/stream" => ("200 OK", EVENT_STREAM, String::new()),
+        "/api/stream" => ("200 OK", EVENT_STREAM, vec![]),
         "/api/history" => {
             let hub = lock(state);
             let Some(server) = query_value(query, "host").and_then(|h| hub.servers.get(h)) else {
@@ -508,7 +512,7 @@ fn respond(
             };
             let range = query_value(query, "range").unwrap_or("1h");
             if let Some(rows) = server.state.history(range, now_ms()) {
-                return ("200 OK", JSON, rows_json(&rows));
+                return ("200 OK", JSON, rows_json(&rows).into());
             }
             drop(hub); // 파일을 읽는 동안 수집을 막지 않는다.
             let (days, bucket) = match range {
@@ -518,7 +522,7 @@ fn respond(
             };
             let host = query_value(query, "host").unwrap_or("");
             let rows = data.map_or(vec![], |d| store::load(d, host, days));
-            ("200 OK", JSON, rows_json(&store::average(&rows, bucket)))
+            ("200 OK", JSON, rows_json(&store::average(&rows, bucket)).into())
         }
         _ => ("404 Not Found", TEXT, "없는 주소입니다.\n".into()),
     }
@@ -587,10 +591,11 @@ fn serve(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; \
-         style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:\r\n\
-         Connection: close\r\n\r\n{body}",
+         style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'\r\n\
+         Connection: close\r\n\r\n",
         body.len()
-    )
+    )?;
+    stream.write_all(&body)
 }
 
 fn arg(name: &str) -> Option<String> {
@@ -756,6 +761,7 @@ mod tests {
         assert_eq!(get("GET / HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"), "200 OK");
         assert_eq!(get("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n"), "403 Forbidden");
         assert_eq!(get("POST / HTTP/1.1\r\nhost: 192.168.1.8:8900\r\n\r\n"), "405 Method Not Allowed");
+        assert_eq!(get("GET /icon-512.png HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"), "200 OK");
         assert_eq!(get("GET /x HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"), "404 Not Found");
         apply_config(&s, servers(&["u@b"]));
         let history = |q: &str| get(&format!("GET /api/history?{q} HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"));

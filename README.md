@@ -56,6 +56,18 @@
 - `~/.config/systemd/user/omm-agent.service`
 - `~/.local/state/omm-agent/`(기록)
 
+## 앱으로 설치
+
+PWA 매니페스트와 아이콘이 들어 있어 브라우저 탭이 아닌 별도 창으로 쓸 수 있습니다. 데이터가 실시간이라 오프라인 기능은 없습니다.
+
+[Omarchy](https://omarchy.org)에서는 터미널에서 다음을 실행하면 앱 실행기(`Super` + `Space`)에 나타납니다. 주소는 plist에 정한 것으로 바꾸세요.
+
+```sh
+omarchy-webapp-install "Server Monitor" http://192.168.1.8:8900 http://192.168.1.8:8900/icon-512.png
+```
+
+아이콘 원본은 `panel/src/app/icon.svg`이고, `icon-512.png`는 거기서 뽑은 것입니다.
+
 ## 기록
 
 1분 평균을 날짜별 CSV로 남깁니다. 서버에는 `~/.local/state/omm-agent/<날짜>.csv`, 맥에는 plist의 `--data` 폴더 아래 `<서버>/<날짜>.csv`입니다. 날짜는 UTC이고, 서버 한 대에 하루 약 65KB입니다. 양쪽 모두 30일이 지난 파일은 자동으로 지웁니다(`record/src/lib.rs`의 `KEEP_DAYS`).

@@ -8,7 +8,10 @@
 // 화면을 그리기 전에 골라 둔 배경을 입혀 깜빡임을 막는다.
 try { document.documentElement.dataset.theme = localStorage.getItem('omm-theme') || 'navy'; } catch { /* 저장소가 막혀 있으면 기본 남색 */ }
 </script>
-<link rel="icon" href="data:,">
+<meta name="theme-color" content="#101c36">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="apple-touch-icon" href="/icon-512.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <style>
 /* 배경 테마. 색상표 버튼도 같은 data-theme을 달아 제 색을 그대로 보여 준다. */
 [data-theme] { --warn: #fbb315; --s2: #e76624; }
@@ -734,6 +737,8 @@ function setRange(r) {
 }
 function setTheme(t) {
   document.documentElement.dataset.theme = t;
+  // 앱으로 띄웠을 때 창 제목 줄도 고른 배경색을 따라간다.
+  document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.documentElement).getPropertyValue('--page').trim();
   $('themes').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.theme === t));
 }
 $('ranges').addEventListener('click', e => { if (e.target.dataset.v) setRange(e.target.dataset.v); });

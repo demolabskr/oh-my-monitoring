@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "서버 모니터링",
+  "short_name": "모니터링",
+  "description": "리눅스 서버 상태를 실시간으로 보는 패널",
+  "lang": "ko",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101c36",
+  "theme_color": "#101c36",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
