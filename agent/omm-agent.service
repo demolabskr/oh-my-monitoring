@@ -1,0 +1,12 @@
+[Unit]
+Description=oh-my-monitoring agent
+
+[Service]
+ExecStart=%h/.local/bin/omm-agent record
+Restart=always
+RestartSec=5
+Nice=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,7 @@
+[package]
+name = "omm-record"
+version = "0.1.0"
+edition = "2021"
+description = "에이전트와 패널이 함께 쓰는 1분 평균 기록 형식"
+license = "MIT"
+publish = false

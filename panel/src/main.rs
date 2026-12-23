@@ -1,7 +1,9 @@
-//! 설정 파일에 적힌 서버마다 SSH로 에이전트를 실행해 표본을 받고, 지정한 주소에서 화면을 보여 준다.
+//! 누가 화면을 보는 동안에만 서버마다 SSH로 접속해 밀린 기록과 실시간 값을 받아 보여 준다.
+//! 아무도 보지 않으면 연결을 끊는다. 그동안의 기록은 서버의 에이전트가 남긴다.
 //! 설정 파일이 바뀌면 다시 켜지 않아도 서버와 워크스페이스 구성이 따라 바뀐다.
 mod store;
 
+use omm_record::{now_ms, Metrics, Row, DAY, KEEP_DAYS, MINUTE};
 use serde_json::{json, value::RawValue, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,24 +13,19 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::Row;
+use std::time::Duration;
+use store::Batch;
 
 const PAGE: &str = include_str!("index.html");
 const HOUR: u64 = 3_600_000;
-const MINUTE: u64 = 60_000;
-/// 수집 간격(초): 누가 화면을 보고 있을 때와 아무도 안 볼 때
-const WATCHED: u32 = 3;
-const IDLE: u32 = 10;
 const RETRY: Duration = Duration::from_secs(5);
+/// 외장 디스크를 이만큼만 기다린다. 막혀 있어도 실시간 값은 보여야 한다.
+const DISK_WAIT: Duration = Duration::from_secs(4);
 const CONFIG_CHECK: Duration = Duration::from_secs(2);
 /// 새 값이 없어도 이 간격으로 빈 줄을 보내, 떠난 브라우저의 접속이 정리되게 한다.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const EVENT_STREAM: &str = "text/event-stream";
 const MAX_CONNECTIONS: usize = 64;
-
-/// CPU %, 메모리 %, 수신, 송신, 읽기, 쓰기(초당 바이트)
-type Metrics = [f64; 6];
 
 #[derive(Default)]
 struct State {
@@ -38,56 +35,62 @@ struct State {
     error: Option<String>,
     latest: Option<Box<RawValue>>,
     latest_at: u64,
-    /// 최근 1시간, 받은 그대로(3초 또는 10초 간격)
-    fine: VecDeque<(u64, Metrics)>,
-    /// 최근 24시간, 1분 평균
-    coarse: VecDeque<(u64, Metrics)>,
-    minute: (u64, Metrics, u32),
+    /// 밀린 기록을 다 받은 때. 바뀌면 화면이 그래프를 다시 받는다.
+    synced: u64,
+    /// 최근 1시간 가운데 화면을 보는 동안 받은 값 그대로
+    fine: VecDeque<Row>,
+    /// 최근 24시간, 서버가 남긴 1분 평균
+    coarse: VecDeque<Row>,
+    /// 가지고 있는 마지막 기록. 다음 접속 때 이 뒤의 것만 받는다.
+    last_row: u64,
+    /// 저장해 둔 기록을 다 읽었는지
+    restored: bool,
 }
 
 impl State {
-    /// 1분이 끝났으면 저장할 평균을 돌려준다.
-    fn push(&mut self, t: u64, m: Metrics) -> Option<Row> {
+    fn push(&mut self, t: u64, m: Metrics) {
         self.fine.push_back((t, m));
         trim(&mut self.fine, t.saturating_sub(HOUR));
+    }
 
-        let slot = t / MINUTE * MINUTE;
-        let mut finished = None;
-        if self.minute.0 != slot {
-            finished = self.minute_average();
-            self.coarse.extend(finished);
-            trim(&mut self.coarse, t.saturating_sub(24 * HOUR));
-            self.minute = (slot, [0.0; 6], 0);
-        }
-        self.minute.1.iter_mut().zip(m).for_each(|(sum, v)| *sum += v);
-        self.minute.2 += 1;
-        finished
+    /// 서버가 보낸 기록을 붙이고, 이미 있던 것을 뺀 나머지를 돌려준다.
+    fn ingest(&mut self, rows: Vec<Row>) -> Vec<Row> {
+        let mut fresh = rows;
+        fresh.retain(|r| {
+            let new = r.0 > self.last_row;
+            self.last_row = self.last_row.max(r.0);
+            new
+        });
+        self.coarse.extend(&fresh);
+        trim(&mut self.coarse, self.last_row.saturating_sub(DAY));
+        fresh
     }
 
     /// 패널을 켜기 전에 저장해 둔 기록을 앞에 붙인다.
     fn restore(&mut self, saved: Vec<Row>) {
-        let first = self.coarse.front().map(|r| r.0).or(self.minute_average().map(|r| r.0));
-        for row in saved.into_iter().rev().filter(|r| first.is_none_or(|f| r.0 < f)) {
+        self.last_row = self.last_row.max(saved.last().map_or(0, |r| r.0));
+        let first = self.coarse.front().map_or(u64::MAX, |r| r.0);
+        for row in saved.into_iter().rev().filter(|r| r.0 < first) {
             self.coarse.push_front(row);
         }
-    }
-
-    fn minute_average(&self) -> Option<(u64, Metrics)> {
-        let (slot, sum, n) = self.minute;
-        (n > 0).then(|| (slot, sum.map(|v| v / n as f64)))
+        trim(&mut self.coarse, self.last_row.saturating_sub(DAY));
+        self.restored = true;
     }
 
     fn history(&self, range: &str, now: u64) -> Option<Vec<Row>> {
-        let fine = |ms: u64| self.fine.iter().filter(move |p| p.0 >= now.saturating_sub(ms)).copied();
+        let recent = |ms: u64| {
+            let from = now.saturating_sub(ms);
+            // 화면을 보지 않아 받은 값이 없는 때는 1분 평균으로 채운다.
+            let covered = |t: u64| self.fine.iter().any(|p| p.0.abs_diff(t) < MINUTE / 2);
+            let mut rows: Vec<Row> = self.coarse.iter().filter(|r| r.0 >= from && !covered(r.0)).copied().collect();
+            rows.extend(self.fine.iter().filter(|p| p.0 >= from));
+            rows.sort_by_key(|r| r.0);
+            rows
+        };
         Some(match range {
-            "5m" => fine(5 * MINUTE).collect(),
-            "1h" => {
-                // 패널을 켠 지 1시간이 안 됐으면 앞부분은 저장된 1분 평균으로 채운다.
-                let first = self.fine.front().map_or(u64::MAX, |p| p.0);
-                let older = |p: &&Row| p.0 >= now.saturating_sub(HOUR) && p.0 < first;
-                self.coarse.iter().filter(older).copied().chain(fine(HOUR)).collect()
-            }
-            "24h" => self.coarse.iter().copied().chain(self.minute_average()).collect(),
+            "5m" => recent(5 * MINUTE),
+            "1h" => recent(HOUR),
+            "24h" => self.coarse.iter().filter(|r| r.0 >= now.saturating_sub(DAY)).copied().collect(),
             _ => return None,
         })
     }
@@ -102,14 +105,10 @@ fn rows_json(rows: &[Row]) -> String {
     Value::Array(rows.iter().map(row).collect()).to_string()
 }
 
-fn trim(q: &mut VecDeque<(u64, Metrics)>, oldest: u64) {
+fn trim(q: &mut VecDeque<Row>, oldest: u64) {
     while q.front().is_some_and(|p| p.0 < oldest) {
         q.pop_front();
     }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn metrics(v: &Value) -> Option<Metrics> {
@@ -122,6 +121,18 @@ fn metrics(v: &Value) -> Option<Metrics> {
         v["io"]["read"].as_f64()?,
         v["io"]["write"].as_f64()?,
     ])
+}
+
+/// 에이전트가 보낸 `{"rows": [[시각, [값 6개]], …]}`
+fn sent_rows(v: &Value) -> Option<Vec<Row>> {
+    let row = |r: &Value| {
+        let mut m = [0.0; 6];
+        for (i, x) in m.iter_mut().enumerate() {
+            *x = r[1][i].as_f64()?;
+        }
+        Some((r[0].as_u64()?, m))
+    };
+    Some(v["rows"].as_array()?.iter().filter_map(row).collect())
 }
 
 // ---------- 설정 ----------
@@ -170,8 +181,8 @@ fn parse_config(text: &str) -> Result<Vec<Workspace>, String> {
 struct Server {
     state: State,
     stop: Arc<AtomicBool>,
-    /// 연결된 에이전트에게 수집 간격을 알려 주는 통로
-    orders: Option<ChildStdin>,
+    /// 연결된 에이전트의 표준 입력. 버리면 에이전트가 끝나고 연결도 끊긴다.
+    link: Option<ChildStdin>,
 }
 
 #[derive(Default)]
@@ -187,17 +198,14 @@ struct Hub {
 }
 
 impl Hub {
-    fn interval(&self) -> u32 {
-        if self.viewers > 0 { WATCHED } else { IDLE }
-    }
-
+    /// 마지막 사람이 떠나면 모든 서버와의 연결을 놓는다.
     fn change_viewers(&mut self, viewers: usize) {
-        let before = self.interval();
         self.viewers = viewers;
-        let interval = self.interval();
-        if interval != before {
-            for orders in self.servers.values_mut().filter_map(|s| s.orders.as_mut()) {
-                let _ = writeln!(orders, "{interval}"); // 끊긴 연결이면 수집 쪽이 알아서 다시 붙는다.
+        if viewers == 0 {
+            for server in self.servers.values_mut() {
+                server.link = None;
+                server.state.connected = false;
+                server.state.error = None;
             }
         }
     }
@@ -221,6 +229,7 @@ impl Hub {
             "connected": s.connected,
             "error": s.error,
             "t": s.latest_at,
+            "synced": s.synced,
             "now": now_ms(),
             "sample": s.latest,
         })
@@ -281,7 +290,7 @@ fn apply_config(
                 if !hub.servers.contains_key(host) {
                     let stop = Arc::new(AtomicBool::new(false));
                     let state = State { version: hub.version + 1, ..Default::default() };
-                    hub.servers.insert(host.clone(), Server { state, stop: stop.clone(), orders: None });
+                    hub.servers.insert(host.clone(), Server { state, stop: stop.clone(), link: None });
                     added.push((host.clone(), stop));
                 }
             }
@@ -317,9 +326,11 @@ fn watch_config(shared: Shared, path: String, agent: Arc<str>, data: Option<Path
                 if let Some(dir) = data.clone() {
                     let (shared, host, stop) = (shared.clone(), host.clone(), stop.clone());
                     thread::spawn(move || {
-                        let rows = store::load(&dir, &host, now_ms() - 24 * HOUR, now_ms());
+                        let rows = store::load(&dir, &host, KEEP_DAYS);
                         update(&shared, &host, &stop, |s| s.restore(rows));
                     });
+                } else {
+                    update(&shared, &host, &stop, |s| s.restored = true);
                 }
                 let (shared, agent, save) = (shared.clone(), agent.clone(), save.clone());
                 let c = Collector { shared, host, agent, stop, save };
@@ -338,18 +349,18 @@ struct Collector {
     host: String,
     agent: Arc<str>,
     stop: Arc<AtomicBool>,
-    save: Option<mpsc::Sender<(String, Row)>>,
+    save: Option<mpsc::Sender<Batch>>,
 }
 
 impl Collector {
-    /// 에이전트를 한 번 실행해 끊길 때까지 받는다. 끝난 이유를 돌려준다.
-    fn collect_once(&self) -> String {
+    /// since 뒤의 기록과 실시간 값을 연결이 끝날 때까지 받는다. 끝난 이유를 돌려준다.
+    fn collect_once(&self, since: u64) -> String {
         let child = Command::new("/usr/bin/ssh")
             .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
             .args(["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"])
             // 매번 거의 같은 글자가 오므로 압축하면 전송량이 10분의 1로 준다.
             .args(["-o", "Compression=yes"])
-            .args(["--", &self.host, &format!("exec {}", self.agent)])
+            .args(["--", &self.host, &format!("exec {} stream {since}", self.agent)])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -363,52 +374,90 @@ impl Collector {
             BufReader::new(stderr).lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()).last()
         });
 
-        let mut orders = child.stdin.take().expect("stdin은 파이프로 열었다");
+        let link = child.stdin.take();
         {
             let mut hub = lock(&self.shared);
-            let _ = writeln!(orders, "{}", hub.interval());
-            if let Some(server) = hub.servers.get_mut(&self.host) {
-                server.orders = Some(orders);
+            // 접속하는 사이 모두 떠났으면 link를 여기서 버려 바로 끝낸다.
+            if hub.viewers > 0 && !self.stop.load(Ordering::Relaxed) {
+                if let Some(server) = hub.servers.get_mut(&self.host) {
+                    server.link = link;
+                }
             }
         }
 
         let stdout = child.stdout.take().expect("stdout은 파이프로 열었다");
+        let mut synced = false;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
             let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+            if let Some(rows) = sent_rows(&value) {
+                self.keep(rows, !synced);
+                continue;
+            }
             let (Some(m), Ok(raw)) = (metrics(&value), RawValue::from_string(line)) else { continue };
             let t = now_ms();
-            let mut finished = None;
             update(&self.shared, &self.host, &self.stop, |s| {
                 s.connected = true;
                 s.error = None;
                 s.latest = Some(raw);
                 s.latest_at = t;
-                finished = s.push(t, m);
+                s.push(t, m);
+                if !synced {
+                    s.synced = t; // 에이전트는 밀린 기록을 먼저 보내므로 첫 표본이 오면 다 받은 것이다.
+                }
             });
-            if let (Some(row), Some(save)) = (finished, &self.save) {
-                let _ = save.send((self.host.clone(), row));
-            }
+            synced = true;
         }
         let _ = child.kill();
         let _ = child.wait();
         last_error.join().ok().flatten().unwrap_or("서버의 에이전트가 종료됐습니다.".into())
     }
 
+    /// 받은 기록을 메모리와 외장에 둔다. wait이면 다 써서 화면이 읽을 수 있을 때까지 잠깐 기다린다.
+    fn keep(&self, rows: Vec<Row>, wait: bool) {
+        let mut fresh = vec![];
+        update(&self.shared, &self.host, &self.stop, |s| fresh = s.ingest(rows));
+        let Some(save) = self.save.as_ref().filter(|_| !fresh.is_empty()) else { return };
+        let (tx, rx) = mpsc::channel();
+        let batch = Batch { host: self.host.clone(), rows: fresh, done: wait.then_some(tx) };
+        if save.send(batch).is_ok() && wait {
+            let _ = rx.recv_timeout(DISK_WAIT);
+        }
+    }
+
     fn run(&self) {
-        while !self.stop.load(Ordering::Relaxed) {
-            let reason = self.collect_once();
-            if self.stop.load(Ordering::Relaxed) {
-                break;
+        let stopped = || self.stop.load(Ordering::Relaxed);
+        let restoring = |h: &mut Hub| !stopped() && h.servers.get(&self.host).is_some_and(|s| !s.state.restored);
+        drop(self.shared.1.wait_timeout_while(lock(&self.shared), DISK_WAIT, restoring));
+        loop {
+            // 누가 화면을 열 때까지 접속하지 않는다.
+            let hub = self.shared.1.wait_while(lock(&self.shared), |h| h.viewers == 0 && !stopped());
+            let hub = hub.unwrap_or_else(|e| e.into_inner());
+            let since = hub.servers.get(&self.host).map_or(0, |s| s.state.last_row);
+            drop(hub);
+            if stopped() {
+                return;
             }
-            eprintln!("[{}] {} 연결 끊김: {reason}", now_ms() / 1000, self.host);
+            let reason = self.collect_once(since);
+            let mut hub = lock(&self.shared);
+            if stopped() {
+                return;
+            }
+            // 우리가 놓은 연결이면 link가 이미 비어 있다.
+            let broken = hub.servers.get_mut(&self.host).is_some_and(|s| s.link.take().is_some());
+            drop(hub);
+            if broken {
+                eprintln!("[{}] {} 연결 끊김: {reason}", now_ms() / 1000, self.host);
+            }
             update(&self.shared, &self.host, &self.stop, |s| {
                 s.connected = false;
-                s.error = Some(reason);
+                s.error = broken.then_some(reason);
             });
-            thread::sleep(RETRY);
+            if broken {
+                thread::sleep(RETRY);
+            }
         }
     }
 }
@@ -468,7 +517,7 @@ fn respond(
                 _ => return ("400 Bad Request", TEXT, "range는 5m, 1h, 24h, 7d, 30d 중 하나입니다.\n".into()),
             };
             let host = query_value(query, "host").unwrap_or("");
-            let rows = data.map_or(vec![], |d| store::load(d, host, now_ms() - days * 24 * HOUR, now_ms()));
+            let rows = data.map_or(vec![], |d| store::load(d, host, days));
             ("200 OK", JSON, rows_json(&store::average(&rows, bucket)))
         }
         _ => ("404 Not Found", TEXT, "없는 주소입니다.\n".into()),
@@ -491,6 +540,7 @@ fn push_events(stream: &mut TcpStream, state: &Shared) -> std::io::Result<()> {
         let viewers = hub.viewers + 1;
         hub.change_viewers(viewers);
     }
+    state.1.notify_all(); // 기다리던 수집 쪽이 접속을 시작한다.
     let _viewer = Viewer(state);
     write!(
         stream,
@@ -599,32 +649,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_one_hour_fine_and_minute_averages() {
+    fn unwatched_time_is_filled_with_minute_averages() {
         let mut s = State::default();
         let start = 1_700_000_040_000 / MINUTE * MINUTE;
-        for i in 0..3600u64 {
-            s.push(start + i * 2000, [(i % 30) as f64; 6]);
-        }
-        let now = start + 3599 * 2000;
-        assert_eq!(s.fine.len(), 1801);
-        let day = s.history("24h", now).unwrap();
-        assert_eq!(day.len(), 120);
-        assert_eq!(day[0].1[0], 14.5);
-        assert_eq!(s.history("5m", now).unwrap().len(), 151);
-        assert!(s.history("7d", now).is_none());
+        let rows = |from: u64, to: u64| (from..to).map(|i| (start + i * MINUTE, [1.0; 6])).collect::<Vec<_>>();
+        s.restore(rows(0, 5));
+        assert_eq!(s.last_row, start + 4 * MINUTE);
+        assert_eq!(s.ingest(rows(3, 10)), rows(5, 10)); // 겹친 것은 버린다.
+        // 8분 40초부터 11분까지 화면을 봤다.
+        (0..=46).for_each(|i| s.push(start + 8 * MINUTE + 40_000 + i * 3_000, [9.0; 6]));
+        s.ingest(rows(10, 13));
+        let hour = s.history("1h", start + 13 * MINUTE).unwrap();
+        assert!(hour.is_sorted_by_key(|r| r.0));
+        assert_eq!(hour.iter().filter(|r| r.1[0] == 9.0).count(), 47);
+        // 화면을 본 9분, 10분, 11분의 평균만 빠진다.
+        assert_eq!(hour.iter().filter(|r| r.1[0] == 1.0).count(), 10);
+        assert_eq!(s.history("5m", start + 13 * MINUTE).unwrap().len(), 49);
+        assert_eq!(s.history("24h", start + 13 * MINUTE).unwrap().len(), 13);
+        assert!(s.history("7d", start).is_none());
     }
 
     #[test]
-    fn restored_rows_fill_time_before_start() {
+    fn old_values_are_dropped() {
         let mut s = State::default();
-        let start = 1_700_000_040_000 / MINUTE * MINUTE;
-        s.push(start + 5_000, [9.0; 6]);
-        s.push(start + 65_000, [9.0; 6]);
-        s.restore((0..4).map(|i| (start - 2 * MINUTE + i * MINUTE, [1.0; 6])).collect());
-        let hour = s.history("1h", start + 65_000).unwrap();
-        // 저장분 2개 + 켜진 첫 1분 평균 + 받은 값 2개. 겹치는 저장분은 버린다.
-        assert_eq!(hour.iter().map(|r| r.1[0]).collect::<Vec<_>>(), [1.0, 1.0, 9.0, 9.0, 9.0]);
-        assert!(hour.is_sorted_by_key(|r| r.0));
+        s.ingest((0..3000).map(|i| (i * MINUTE, [0.0; 6])).collect());
+        (0..3600).for_each(|i| s.push(i * 2000, [0.0; 6]));
+        assert_eq!((s.coarse.len(), s.fine.len()), (1441, 1801));
+    }
+
+    #[test]
+    fn reads_rows_sent_by_agent() {
+        let v = json!({"rows": [[60_000, [1.5, 2, 3, 4, 5, 6]], ["x"], [120_000, [0, 0, 0, 0, 0, 0]]]});
+        assert_eq!(sent_rows(&v).unwrap(), [(60_000, [1.5, 2.0, 3.0, 4.0, 5.0, 6.0]), (120_000, [0.0; 6])]);
+        assert!(sent_rows(&json!({"cpu": {}})).is_none());
+    }
+
+    #[test]
+    fn last_viewer_leaving_clears_connection() {
+        let s = Shared::default();
+        let added = apply_config(&s, servers(&["a"]));
+        update(&s, "a", &added[0].1, |st| st.connected = true);
+        lock(&s).change_viewers(1);
+        assert!(lock(&s).servers["a"].state.connected);
+        lock(&s).change_viewers(0);
+        assert!(!lock(&s).servers["a"].state.connected);
     }
 
     #[test]

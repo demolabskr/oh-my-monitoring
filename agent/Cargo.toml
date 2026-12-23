@@ -3,8 +3,10 @@ name = "omm-agent"
 version = "0.1.0"
 edition = "2021"
 description = "리눅스 서버 상태를 읽어 한 줄 JSON으로 내보내는 수집 에이전트"
+license = "MIT"
 publish = false
 
 [dependencies]
+omm-record = { path = "../record" }
 libc = "0.2"
 serde_json = "1"

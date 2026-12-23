@@ -25,6 +25,7 @@ name = "omm-agent"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "omm-record",
  "serde_json",
 ]
 
@@ -32,8 +33,13 @@ dependencies = [
 name = "omm-panel"
 version = "0.1.0"
 dependencies = [
+ "omm-record",
  "serde_json",
 ]
+
+[[package]]
+name = "omm-record"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

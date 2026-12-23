@@ -290,10 +290,11 @@ function duration(s) {
 const clock = (t, sec) => new Date(t).toLocaleTimeString('ko-KR',
   { hour: '2-digit', minute: '2-digit', second: sec ? '2-digit' : undefined, hour12: false });
 
+// 화면을 보지 않은 동안은 1분 평균이라, 짧은 기간도 2분 남짓까지는 이어진 것으로 본다.
 // 기간마다: 이름, 길이, 이보다 벌어지면 끊긴 것으로 보는 간격, 기록을 다시 받는 주기(없으면 새로 온 값을 이어 붙임)
 const RANGES = {
-  '5m': { name: '5분', span: 300e3, gap: 35e3 },
-  '1h': { name: '1시간', span: 3600e3, gap: 90e3 },
+  '5m': { name: '5분', span: 300e3, gap: 150e3 },
+  '1h': { name: '1시간', span: 3600e3, gap: 150e3 },
   '24h': { name: '24시간', span: 86400e3, gap: 180e3, refetch: 60e3 },
   '7d': { name: '7일', span: 7 * 86400e3, gap: 25 * 60e3, refetch: 600e3 },
   '30d': { name: '30일', span: 30 * 86400e3, gap: 150 * 60e3, refetch: 600e3 },
@@ -630,6 +631,7 @@ function makePanel(host) {
     } catch { /* 다음 표본이 올 때 다시 받는다. */ }
     draw();
   }
+  let synced; // 서버가 밀린 기록을 다 보낸 때
   function receive(st) {
     refreshStatus();
     if (!st.sample) return;
@@ -637,6 +639,7 @@ function makePanel(host) {
     render();
     const points = data.points, last = points.length ? points[points.length - 1][0] : 0;
     const waited = performance.now() - historyAt;
+    if (st.connected && st.synced !== synced) { synced = st.synced; return void loadHistory(); }
     if (RANGES[range].refetch) { if (waited > RANGES[range].refetch) return void loadHistory(); }
     else if (st.t - last > 12e3) { if (waited > 2e3) return void loadHistory(); }
     else if (st.t > last) {

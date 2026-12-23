@@ -3,7 +3,9 @@ name = "omm-panel"
 version = "0.1.0"
 edition = "2021"
 description = "SSH로 에이전트 데이터를 받아 보여 주는 로컬 모니터링 패널"
+license = "MIT"
 publish = false
 
 [dependencies]
+omm-record = { path = "../record" }
 serde_json = { version = "1", features = ["raw_value"] }

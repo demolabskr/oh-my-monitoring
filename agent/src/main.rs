@@ -1,17 +1,21 @@
-//! 서버 상태를 한 줄 JSON으로 표준 출력에 쓴다. 포트를 열거나 파일을 쓰지 않는다.
-//! 패널이 SSH로 실행하고, 표준 입력으로 수집 간격(초)을 한 줄씩 알려 준다. 입력이 닫히면 끝난다.
+//! 서버 상태를 읽는 에이전트. 포트를 열지 않는다.
+//!   omm-agent record           늘 돌면서 1분 평균을 이 서버에 남긴다(systemd 서비스).
+//!   omm-agent stream [시각]    시각(밀리초) 뒤의 기록과 실시간 값을 한 줄 JSON으로 출력한다.
+//!                              누가 화면을 볼 때만 패널이 SSH로 실행하며, 표준 입력이 닫히면 끝난다.
+use omm_record::{now_ms, Metrics, Minute, DAY, MINUTE};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::{fs::MetadataExt, net::UnixStream};
-use std::path::Path;
-use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-/// 패널이 간격을 알려 주기 전까지 쓰는 값
-const DEFAULT_INTERVAL: Duration = Duration::from_secs(3);
+/// 화면을 보는 동안 값을 보내는 간격
+const STREAM_EVERY: Duration = Duration::from_secs(3);
+/// 1분 평균을 내려고 값을 읽는 간격
+const RECORD_EVERY: Duration = Duration::from_secs(10);
 /// 너무 붙은 두 표본은 비율이 튀므로 이만큼은 띄운다.
 const MIN_GAP: Duration = Duration::from_millis(500);
 /// 컨테이너 목록은 이보다 자주 새로 읽지 않는다.
@@ -266,6 +270,24 @@ struct Collector {
     docker_at: Option<Instant>,
 }
 
+/// 네 파일만 읽으면 나오는 기본 값. 늘 도는 기록은 이것만 쓴다.
+struct Base {
+    secs: f64,
+    cpu: Value,
+    mem: String,
+    io: (u64, u64),
+    net: (u64, u64),
+}
+
+impl Base {
+    fn metrics(&self) -> Metrics {
+        let (total, avail) = (meminfo(&self.mem, "MemTotal"), meminfo(&self.mem, "MemAvailable"));
+        let used = total.saturating_sub(avail) as f64 / total.max(1) as f64 * 100.0;
+        let cpu = self.cpu["pct"].as_f64().unwrap_or(0.0);
+        [cpu, used, self.net.0 as f64, self.net.1 as f64, self.io.0 as f64, self.io.1 as f64]
+    }
+}
+
 impl Collector {
     fn new() -> Self {
         let os = read("/etc/os-release")
@@ -291,7 +313,7 @@ impl Collector {
         }
     }
 
-    fn sample(&mut self) -> Value {
+    fn base(&mut self) -> Base {
         let now = Instant::now();
         let secs = now.duration_since(self.at).as_secs_f64().max(0.001);
         self.at = now;
@@ -319,6 +341,20 @@ impl Collector {
         let mem = read("/proc/meminfo");
         let io = parse_diskstats(&read("/proc/diskstats"), is_disk);
         let net = parse_net(&read("/proc/net/dev"), is_nic);
+        let base = Base {
+            secs,
+            cpu: cpu_json,
+            mem,
+            io: (rate(io.0, self.io.0), rate(io.1, self.io.1)),
+            net: (rate(net.0, self.net.0), rate(net.1, self.net.1)),
+        };
+        self.io = io;
+        self.net = net;
+        base
+    }
+
+    fn sample(&mut self) -> Value {
+        let Base { secs, cpu, mem, io, net } = self.base();
         let load: Vec<f64> = read("/proc/loadavg")
             .split_whitespace()
             .take(3)
@@ -332,24 +368,21 @@ impl Collector {
         let disks: Vec<Value> =
             parse_mounts(&read("/proc/mounts")).iter().filter_map(|m| disk_usage(m)).collect();
 
-        let out = json!({
-            "t": SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+        json!({
+            "t": now_ms(),
             "host": self.host, "os": self.os, "kernel": self.kernel, "uptime": uptime,
-            "cpu": cpu_json,
+            "cpu": cpu,
             "load": load,
             "mem": {
                 "total": meminfo(&mem, "MemTotal"), "avail": meminfo(&mem, "MemAvailable"),
                 "swap_total": meminfo(&mem, "SwapTotal"), "swap_free": meminfo(&mem, "SwapFree"),
             },
             "disks": disks,
-            "io": { "read": rate(io.0, self.io.0), "write": rate(io.1, self.io.1) },
-            "net": { "rx": rate(net.0, self.net.0), "tx": rate(net.1, self.net.1) },
+            "io": { "read": io.0, "write": io.1 },
+            "net": { "rx": net.0, "tx": net.1 },
             "procs": self.top_procs(secs),
             "containers": self.container_rows(secs),
-        });
-        self.io = io;
-        self.net = net;
-        out
+        })
     }
 
     /// CPU 상위와 메모리 상위를 합친 목록. CPU는 코어 하나를 100%로 센다(top과 같다).
@@ -408,45 +441,72 @@ impl Collector {
     }
 }
 
-fn parse_interval(line: &str) -> Option<Duration> {
-    let secs = line.trim().parse::<u64>().ok()?;
-    (1..=60).contains(&secs).then(|| Duration::from_secs(secs))
-}
-
-fn main() {
-    let (tx, orders) = channel();
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if parse_interval(&line).is_some_and(|i| tx.send(i).is_err()) {
-                return;
+/// 늘 돌면서 1분 평균을 남긴다.
+fn record(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut c = Collector::new();
+    c.base(); // 첫 값은 비교할 앞 값이 없어 버린다.
+    let mut minute = Minute::default();
+    let mut pruned_day = 0;
+    loop {
+        std::thread::sleep(RECORD_EVERY);
+        let now = now_ms();
+        if let Some(row) = minute.push(now, c.base().metrics()) {
+            if let Err(e) = omm_record::append(dir, &[row]) {
+                eprintln!("기록을 저장하지 못했습니다: {}: {e}", dir.display());
             }
         }
+        if pruned_day != now / DAY {
+            omm_record::prune(dir, now);
+            pruned_day = now / DAY;
+        }
+    }
+}
+
+/// 밀린 기록을 먼저 보내고 실시간 값을 이어 보낸다. 그 사이 끝난 1분 평균도 함께 보낸다.
+fn stream(dir: &Path, since: u64) -> std::io::Result<()> {
+    std::thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0); // 패널이 연결을 놓았다.
     });
-    let mut interval = DEFAULT_INTERVAL;
+    let mut last = since;
     let mut c = Collector::new();
-    c.sample(); // 첫 표본은 비교할 앞 값이 없어 버린다.
+    c.sample();
     std::thread::sleep(MIN_GAP);
     let mut out = std::io::stdout().lock();
     loop {
-        let line = c.sample();
-        if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
-            return;
-        }
-        // 다음 차례까지 기다리되, 간격이 짧아지면 기다리던 것을 멈추고 바로 보낸다.
-        while let Some(wait) = interval.checked_sub(c.at.elapsed()).filter(|w| !w.is_zero()) {
-            match orders.recv_timeout(wait) {
-                Ok(new) => {
-                    let faster = new < interval;
-                    interval = new;
-                    if faster {
-                        std::thread::sleep(MIN_GAP.saturating_sub(c.at.elapsed()));
-                        break;
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return,
+        // 마지막으로 보낸 것의 다음 1분이 끝났을 때만 파일을 본다.
+        if now_ms() >= last.saturating_add(2 * MINUTE) {
+            let rows = omm_record::load(dir, last + 1, now_ms());
+            for part in rows.chunks(1440) {
+                let part: Vec<Value> = part.iter().map(|(t, m)| json!([t, m])).collect();
+                writeln!(out, "{}", json!({ "rows": part }))?;
             }
+            last = rows.last().map_or(last, |r| r.0);
         }
+        writeln!(out, "{}", c.sample())?;
+        out.flush()?;
+        std::thread::sleep(STREAM_EVERY.saturating_sub(c.at.elapsed()));
+    }
+}
+
+fn main() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let dir = home.join(".local/state/omm-agent");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["record"] => record(&dir),
+        ["stream"] => stream(&dir, 0),
+        ["stream", since] if since.parse::<u64>().is_ok() => stream(&dir, since.parse().unwrap_or(0)),
+        _ => {
+            eprintln!("사용법: omm-agent record | omm-agent stream [밀리초 시각]");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
     }
 }
 
@@ -464,9 +524,15 @@ mod tests {
     }
 
     #[test]
-    fn interval_accepts_only_sane_seconds() {
-        assert_eq!(parse_interval("10\n"), Some(Duration::from_secs(10)));
-        assert!(["0", "61", "-3", "x", ""].iter().all(|x| parse_interval(x).is_none()));
+    fn base_metrics_follow_record_order() {
+        let b = Base {
+            secs: 1.0,
+            cpu: json!({ "pct": 12.5 }),
+            mem: "MemTotal: 200 kB\nMemAvailable: 50 kB\n".into(),
+            io: (3, 4),
+            net: (1, 2),
+        };
+        assert_eq!(b.metrics(), [12.5, 75.0, 1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]

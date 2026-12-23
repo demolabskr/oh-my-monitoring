@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "panel"]
+members = ["agent", "panel", "record"]
 resolver = "2"
 
 [profile.release]

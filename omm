@@ -10,6 +10,15 @@ BINARY = f"/Volumes/Backups/insights-video-maker/build/oh-my-monitoring/target/{
 UPLOAD = ("mkdir -p ~/.local/bin && cat > ~/.local/bin/omm-agent.new && chmod 755 ~/.local/bin/omm-agent.new"
           " && mv ~/.local/bin/omm-agent.new ~/.local/bin/omm-agent")
 
+SERVICE = os.path.join(ROOT, "agent", "omm-agent.service")
+# 로그인하지 않아도, 재부팅한 뒤에도 돌게 linger를 켠다. 서버에 따라 이것만 관리자 권한이 필요하다.
+ENABLE = ("mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/omm-agent.service"
+          " && { loginctl enable-linger 2>/dev/null || sudo -n loginctl enable-linger \"$(id -un)\"; }"
+          " && systemctl --user daemon-reload && systemctl --user enable --quiet omm-agent"
+          " && systemctl --user restart omm-agent && sleep 1 && systemctl --user is-active --quiet omm-agent")
+REMOVE = ("systemctl --user disable --now omm-agent; rm -r ~/.config/systemd/user/omm-agent.service"
+          " ~/.local/bin/omm-agent ~/.local/state/omm-agent")
+
 
 def load():
     if not os.path.exists(CONFIG):  # 저장소에는 없다. 첫 서버를 추가할 때 만들어진다.
@@ -54,7 +63,7 @@ def build():
 
 
 def install(host):
-    """에이전트를 올리고 표본 하나를 받아 실제로 도는지 확인한다. 문제가 있으면 이유를 돌려준다."""
+    """에이전트를 올려 값이 나오는지 확인하고 서비스로 등록한다. 문제가 있으면 이유를 돌려준다."""
     try:
         r = ssh(host, "uname -sm")
         kind = r.stdout.decode().strip()
@@ -66,7 +75,11 @@ def install(host):
             r = ssh(host, UPLOAD, stdin=f)
         if r.returncode:
             return "에이전트를 올리지 못했습니다: " + r.stderr.decode().strip()
-        json.loads(ssh(host, "~/.local/bin/omm-agent | head -n 1", stdin=subprocess.DEVNULL).stdout)
+        json.loads(ssh(host, f"sleep 2 | ~/.local/bin/omm-agent stream {2**53} | head -n 1").stdout)
+        with open(SERVICE, "rb") as f:
+            r = ssh(host, ENABLE, stdin=f)
+        if r.returncode:
+            return "에이전트를 올렸지만 서비스로 등록하지 못했습니다: " + r.stderr.decode().strip()
     except subprocess.TimeoutExpired:
         return "서버가 60초 안에 응답하지 않았습니다."
     except ValueError:
@@ -132,7 +145,7 @@ def main():
             workspace(config, o.workspace)["servers"].append(s)
             print(f"{o.host}을(를) «{o.workspace}»(으)로 옮겼습니다.")
         else:
-            print(f"{o.host}을(를) 뺐습니다. 서버의 에이전트까지 지우려면: ssh {o.host} 'rm ~/.local/bin/omm-agent'")
+            print(f"{o.host}을(를) 뺐습니다. 서버의 서비스와 기록까지 지우려면:\n  ssh {o.host} '{REMOVE}'")
         if not w["servers"] and len(config["workspaces"]) > 1:
             config["workspaces"].remove(w)
             print(f"빈 워크스페이스 «{w['name']}»을(를) 지웠습니다.")
