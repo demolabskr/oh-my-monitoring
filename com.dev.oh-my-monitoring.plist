@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.dev.oh-my-monitoring</string>
+<key>ProgramArguments</key><array>
+  <string>/Users/dev/Apps/oh-my-monitoring/bin/omm-panel</string>
+  <string>--bind</string><string>192.168.1.8:8900</string>
+  <string>--config</string><string>/Users/dev/Apps/oh-my-monitoring/servers.json</string>
+  <string>--data</string><string>/Volumes/Storages/oh-my-monitoring</string>
+</array>
+<key>EnvironmentVariables</key><dict><key>HOME</key><string>/Users/dev</string></dict>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>10</integer>
+<key>StandardOutPath</key><string>/Users/dev/Library/Logs/oh-my-monitoring/panel.log</string>
+<key>StandardErrorPath</key><string>/Users/dev/Library/Logs/oh-my-monitoring/panel.log</string>
+</dict></plist>

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""서버와 워크스페이스를 관리한다. servers.json을 고치면 패널이 2초 안에 스스로 반영한다."""
+import argparse, json, os, re, subprocess, sys
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+CONFIG = os.path.join(ROOT, "servers.json")
+TARGET = "x86_64-unknown-linux-musl"
+BINARY = f"/Volumes/Backups/insights-video-maker/build/oh-my-monitoring/target/{TARGET}/release/omm-agent"
+# 돌고 있는 파일은 덮어쓸 수 없으므로 새 이름으로 올린 뒤 바꿔 넣는다.
+UPLOAD = ("mkdir -p ~/.local/bin && cat > ~/.local/bin/omm-agent.new && chmod 755 ~/.local/bin/omm-agent.new"
+          " && mv ~/.local/bin/omm-agent.new ~/.local/bin/omm-agent")
+
+
+def load():
+    if not os.path.exists(CONFIG):  # 저장소에는 없다. 첫 서버를 추가할 때 만들어진다.
+        return {"workspaces": []}
+    with open(CONFIG, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save(config):
+    with open(CONFIG + ".new", "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(CONFIG + ".new", CONFIG)
+
+
+def find(config, host):
+    for w in config["workspaces"]:
+        for s in w["servers"]:
+            if s["host"] == host:
+                return w, s
+    return None, None
+
+
+def workspace(config, name):
+    """이름으로 찾고, 없으면 새로 만든다."""
+    for w in config["workspaces"]:
+        if w["name"] == name:
+            return w
+    w = {"name": name, "servers": []}
+    config["workspaces"].append(w)
+    return w
+
+
+def ssh(host, command, **kw):
+    return subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, command],
+                          capture_output=True, timeout=60, **kw)
+
+
+def build():
+    subprocess.run([os.path.join(ROOT, "cargo.sh"), "build", "--release", "-p", "omm-agent", "--target", TARGET],
+                   check=True)
+
+
+def install(host):
+    """에이전트를 올리고 표본 하나를 받아 실제로 도는지 확인한다. 문제가 있으면 이유를 돌려준다."""
+    try:
+        r = ssh(host, "uname -sm")
+        kind = r.stdout.decode().strip()
+        if r.returncode:
+            return "SSH로 접속하지 못했습니다: " + r.stderr.decode().strip()
+        if kind != "Linux x86_64":
+            return f"지원하지 않는 서버입니다({kind}). Linux x86_64만 됩니다."
+        with open(BINARY, "rb") as f:
+            r = ssh(host, UPLOAD, stdin=f)
+        if r.returncode:
+            return "에이전트를 올리지 못했습니다: " + r.stderr.decode().strip()
+        json.loads(ssh(host, "~/.local/bin/omm-agent | head -n 1", stdin=subprocess.DEVNULL).stdout)
+    except subprocess.TimeoutExpired:
+        return "서버가 60초 안에 응답하지 않았습니다."
+    except ValueError:
+        return "에이전트를 올렸지만 값이 나오지 않습니다."
+    return None
+
+
+def main():
+    p = argparse.ArgumentParser(prog="./omm", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="명령")
+    a = sub.add_parser("add", help="에이전트를 설치하고 서버를 추가한다")
+    a.add_argument("host", help="SSH 호스트(~/.ssh/config의 이름)")
+    a.add_argument("-w", "--workspace", help="넣을 워크스페이스(없으면 새로 만든다, 생략하면 첫 번째)")
+    a.add_argument("-n", "--name", help="화면에 쓸 이름(생략하면 서버의 호스트 이름)")
+    m = sub.add_parser("move", help="서버를 다른 워크스페이스로 옮긴다")
+    m.add_argument("host")
+    m.add_argument("workspace")
+    r = sub.add_parser("remove", help="서버를 화면에서 뺀다")
+    r.add_argument("host")
+    g = sub.add_parser("agent", help="에이전트를 다시 빌드해 설치한다")
+    g.add_argument("host", nargs="*", help="생략하면 모든 서버")
+    sub.add_parser("list", help="구성을 본다")
+    o = p.parse_args()
+    config = load()
+
+    if o.cmd == "list":
+        for w in config["workspaces"]:
+            print(w["name"])
+            for s in w["servers"]:
+                print("  " + s["host"] + (f" ({s['name']})" if s.get("name") else ""))
+        return
+    if o.cmd == "agent":
+        hosts = o.host or [s["host"] for w in config["workspaces"] for s in w["servers"]]
+        build()
+        failed = False
+        for host in hosts:
+            error = install(host)
+            failed |= bool(error)
+            print(f"{host}: {error or '에이전트 설치 완료'}")
+        sys.exit(failed)
+
+    w, s = find(config, o.host)
+    if o.cmd == "add":
+        if s:
+            sys.exit(f"이미 «{w['name']}»에 있습니다. 옮기려면: ./omm move {o.host} <워크스페이스>")
+        if not re.fullmatch(r"[A-Za-z0-9._@:/][A-Za-z0-9._@:/-]*", o.host):
+            sys.exit(f"쓸 수 없는 SSH 호스트입니다: {o.host}")
+        build()
+        error = install(o.host)
+        if error:
+            sys.exit(f"{o.host}: {error}")
+        s = {"host": o.host}
+        if o.name:
+            s["name"] = o.name
+        name = o.workspace or (config["workspaces"][0]["name"] if config["workspaces"] else "기본")
+        workspace(config, name)["servers"].append(s)
+        print(f"{o.host}을(를) «{name}»에 추가했습니다.")
+    else:
+        if not s:
+            sys.exit(f"구성에 없는 서버입니다: {o.host}")
+        w["servers"].remove(s)
+        if o.cmd == "move":
+            workspace(config, o.workspace)["servers"].append(s)
+            print(f"{o.host}을(를) «{o.workspace}»(으)로 옮겼습니다.")
+        else:
+            print(f"{o.host}을(를) 뺐습니다. 서버의 에이전트까지 지우려면: ssh {o.host} 'rm ~/.local/bin/omm-agent'")
+        if not w["servers"] and len(config["workspaces"]) > 1:
+            config["workspaces"].remove(w)
+            print(f"빈 워크스페이스 «{w['name']}»을(를) 지웠습니다.")
+    save(config)
+
+
+main()

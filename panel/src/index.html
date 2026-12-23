@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="navy">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>서버 모니터링</title>
+<script>
+// 화면을 그리기 전에 골라 둔 배경을 입혀 깜빡임을 막는다.
+try { document.documentElement.dataset.theme = localStorage.getItem('omm-theme') || 'navy'; } catch { /* 저장소가 막혀 있으면 기본 남색 */ }
+</script>
+<link rel="icon" href="data:,">
+<style>
+/* 배경 테마. 색상표 버튼도 같은 data-theme을 달아 제 색을 그대로 보여 준다. */
+[data-theme] { --warn: #fbb315; --s2: #e76624; }
+[data-theme=white], [data-theme=sky], [data-theme=cream] {
+  color-scheme: light;
+  --s1: #257de0; --track: #cce3fd; --good: #008a17; --crit: #dc3c3d;
+  --warn-track: #fdeccb; --crit-track: #f7d5d5;
+}
+[data-theme=navy], [data-theme=charcoal], [data-theme=teal] {
+  color-scheme: dark;
+  --s1: #338ced; --track: #23436d; --good: #0aac23; --crit: #e85a5b;
+  --warn-track: #4f4020; --crit-track: #5a2b38;
+}
+[data-theme=white] { --page: #f0f0ee; --surface: #ffffff; --line: #dededb; --text: #191919; --muted: #5f5f5f; }
+[data-theme=sky] { --page: #dde8f7; --surface: #fafcff; --line: #c6d5ea; --text: #14213a; --muted: #4d5d78; }
+[data-theme=cream] { --page: #f1e7d3; --surface: #fffcf5; --line: #dfd2b8; --text: #2a2318; --muted: #6a5d47; }
+[data-theme=navy] { --page: #101c36; --surface: #182747; --line: #2c3f66; --text: #eef3fc; --muted: #a5b4d0; }
+[data-theme=charcoal] { --page: #1d2024; --surface: #272b31; --line: #3b4048; --text: #f0f1f3; --muted: #a9afb8; }
+[data-theme=teal] { --page: #0d2225; --surface: #143033; --line: #28494c; --text: #ebf5f4; --muted: #9dbab9; }
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--page); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+}
+/* 페이지는 스크롤하지 않는다. 남는 높이를 서버 패널들이 똑같이 나눠 갖는다. */
+main { height: 100dvh; display: flex; flex-direction: column; gap: 8px; padding: 8px 12px 12px; overflow: hidden; }
+main > * { flex: none; }
+.muted { color: var(--muted); }
+.alert { margin: 0; padding: 10px 14px; border-radius: 8px; background: var(--crit-track); overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+
+/* 위쪽 도구 줄 */
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
+.group { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+#tools { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; margin-left: auto; }
+.tab, .sort, .link {
+  font: inherit; color: var(--muted); background: none; border: 1px solid transparent;
+  border-radius: 7px; padding: 3px 10px; cursor: pointer;
+}
+.tab:hover, .sort:hover, .link:hover { color: var(--text); }
+.tab[aria-pressed=true] { background: var(--surface); border-color: var(--line); color: var(--text); font-weight: 600; }
+.tab small { font-weight: 400; margin-left: 6px; }
+#themes { gap: 8px; }
+#themes span { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
+#themes button {
+  width: 22px; height: 22px; padding: 0; border-radius: 50%; cursor: pointer; color: inherit;
+  border: 1px solid var(--muted); background: linear-gradient(135deg, var(--page) 50%, var(--surface) 50%);
+}
+#themes button[aria-pressed=true] { outline: 2px solid currentColor; outline-offset: 2px; }
+#themes button:focus-visible { outline: 3px solid var(--s1); outline-offset: 2px; }
+
+/* 서버 한 대 = 패널 하나. 안쪽 배치는 창이 아니라 패널 폭을 따르고, 얼마나 줄여 보일지(data-level)는 JS의 fit이 정한다. */
+#servers { flex: 1; min-height: 0; display: grid; grid-auto-rows: minmax(0, 1fr); gap: 10px; }
+.panel {
+  container: panel / inline-size; min-width: 0; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column; gap: 8px;
+  border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px 10px;
+  background: color-mix(in srgb, var(--surface) 40%, var(--page));
+}
+.panel > * { flex: none; }
+.panel > .charts { flex: 1 0 auto; }
+.panel-head { display: flex; flex-wrap: wrap; gap: 0 12px; align-items: baseline; }
+h2, .line { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+h2 { font-size: 18px; line-height: 26px; margin: 0; }
+h3 { font-size: 13px; line-height: 20px; font-weight: 600; margin: 0; white-space: nowrap; }
+h3 small { font-weight: 400; color: var(--muted); margin-left: 6px; }
+.sys, .vitals { order: 1; width: 100%; font-size: 12px; } /* 좁은 패널에서는 이름 아래, 넓으면 이름 옆 */
+.vitals { font-size: 13px; }
+.tight .sys { display: none; }
+.open-table { padding: 0 6px; margin-left: auto; font-size: 13px; white-space: nowrap; }
+.open-table .long { display: none; }
+.status { display: flex; gap: 6px; align-items: center; white-space: nowrap; }
+.status i { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.status[data-s=ok] i { background: var(--good); }
+.status[data-s=bad] i { background: var(--crit); border-radius: 1px; }
+.panel .alert { padding: 4px 10px; font-size: 13px; }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 0; }
+.tiles, .charts, .lists { display: grid; gap: 8px; }
+.tiles, .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.lists { grid-template-columns: minmax(0, 1fr); }
+
+.tile .figure { display: flex; flex-direction: column; min-width: 0; }
+.tile .value { font-size: 26px; font-weight: 600; line-height: 32px; white-space: nowrap; }
+.tile .note { color: var(--muted); font-size: 12px; line-height: 18px; text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-level="1"] .tile { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding-block: 4px; }
+[data-level="1"] .tile .figure { flex: 1; flex-direction: row; align-items: baseline; justify-content: flex-end; gap: 10px; }
+[data-level="1"] .tile .value { font-size: 18px; line-height: 24px; }
+[data-level="1"] .tile .note { display: none; }
+.tight .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tight .tile { padding: 3px 8px; }
+.tight .tile h3 { font-size: 11px; line-height: 14px; font-weight: 400; }
+.tight .tile .value { font-size: 15px; line-height: 20px; }
+.tight .tile .note, .tight .tile .word { display: none; }
+[data-level="5"] .charts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+[data-level="5"] .legend { display: none; }
+/* 아주 낮은 칸에서는 끊긴 이유를 상태 문구에 마우스를 올려 본다. */
+:is([data-level="5"], [data-level="6"], [data-level="7"]) .alert { display: none; }
+[data-level="7"] .status { margin-left: auto; }
+
+@container panel (min-width: 620px) {
+  .panel-head { flex-wrap: nowrap; }
+  .sys, .vitals, .tight .sys { display: block; order: 0; width: auto; font-size: 13px; }
+  .open-table .long { display: inline; }
+  .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .brief { flex-direction: row; }
+  /* 왼쪽에 디스크와 컨테이너, 오른쪽에 프로세스 */
+  .lists { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: auto 1fr; }
+  .procs { grid-column: 2; grid-row: 1 / 3; }
+  .brief-only .procs { grid-column: 1 / -1; }
+  .tight .charts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .tight .tile { display: flex; justify-content: space-between; align-items: center; }
+}
+@container panel (min-width: 1100px) {
+  .charts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .tile .figure { flex-direction: row; justify-content: space-between; align-items: baseline; gap: 10px; }
+  [data-level="1"] .tile .note { display: block; }
+}
+
+.charts { grid-auto-rows: minmax(min-content, 1fr); }
+.charts .card { container: chart / inline-size; display: flex; flex-direction: column; }
+/* 줄 수는 값의 길이가 아니라 칸 폭으로만 정한다. 그래야 값이 바뀌어도 높이가 움직이지 않는다. */
+.chart-head { display: flex; gap: 0 12px; align-items: baseline; line-height: 20px; }
+@container chart (max-width: 270px) { .chart-head.pair { flex-direction: column; } .chart-head.pair .legend { align-self: flex-end; } }
+@container chart (max-width: 210px) { .per { display: none; } .chart-head .legend { font-size: 11px; gap: 6px; } .chart-head .key { width: 8px; margin-right: 3px; } }
+@container chart (max-width: 165px) { .chart-head .legend { font-size: 10px; gap: 4px; } .chart-head .key { width: 6px; margin-right: 2px; } }
+.legend { margin-left: auto; display: flex; gap: 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.legend b { color: var(--text); font-weight: 600; }
+.key { display: inline-block; width: 12px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 5px; }
+.plot { position: relative; flex: 1 0 var(--plot, 100px); min-height: var(--plot, 100px); }
+.plot svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
+.plot text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.empty { position: absolute; inset: 0; font-size: 12px; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
+.tip {
+  position: absolute; top: 0; z-index: 1; pointer-events: none; white-space: nowrap; font-size: 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / .12);
+}
+.tip b { font-weight: 600; margin-right: 6px; }
+
+.disks { display: grid; grid-template-columns: auto 1fr minmax(46px, auto) minmax(88px, auto); gap: 0 10px; align-items: center; font-size: 13px; line-height: 22px; }
+.disks .line { max-width: 140px; }
+.disks .total { color: var(--text); }
+.tight .disks .word { display: none; }
+.bar { height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
+.bar i { display: block; height: 100%; border-radius: 4px; background: var(--s1); }
+.bar.warn { background: var(--warn-track); } .bar.warn i { background: var(--warn); }
+.bar.crit { background: var(--crit-track); } .bar.crit i { background: var(--crit); }
+.brief { display: flex; flex-direction: column; gap: 0 24px; padding-block: 3px; font-size: 13px; line-height: 20px; }
+.brief .line { max-width: 100%; }
+
+table { width: 100%; border-collapse: collapse; }
+th { font-weight: 500; color: var(--muted); font-size: 13px; text-align: left; }
+th, td { padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+th:last-child, td:last-child { padding-right: 0; }
+/* 패널 안의 표는 한 줄 높이를 고정해, 몇 줄이 들어갈지 흔들리지 않게 한다. */
+.panel table { table-layout: fixed; font-size: 13px; }
+.panel th, .panel td { height: 23px; padding: 0 8px 0 0; line-height: 20px; vertical-align: middle; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel th { height: 20px; font-size: 12px; line-height: 18px; }
+.panel th:last-child, .panel td:last-child { padding-right: 0; }
+.c-cpu { width: 58px; } .c-mem { width: 72px; } .c-pid { width: 76px; } .c-user { width: 26%; } .c-state { width: 72px; }
+td small { color: var(--muted); font-size: 12px; line-height: 1; }
+.raw { display: none; }
+.sort { padding: 0; border: 0; border-radius: 3px; font-size: 12px; }
+.sort[aria-pressed=true] { color: var(--text); font-weight: 600; }
+.sort[aria-pressed=true]::after { content: " ↓"; }
+@container panel (max-width: 400px) { .pid { display: none; } }
+@container panel (min-width: 900px) { .c-state { width: 42%; } .raw { display: inline; } }
+
+dialog {
+  width: min(1000px, calc(100vw - 32px)); max-height: 85vh; padding: 0; overflow: hidden;
+  color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+}
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: rgb(0 0 0 / .5); }
+.dialog-head { display: flex; gap: 12px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+.dialog-head h2 { font-size: 16px; }
+.dialog-head button { margin-left: auto; white-space: nowrap; }
+.dialog-body { overflow: auto; padding: 0 20px 16px; overscroll-behavior: contain; }
+.dialog-body table { margin: 0; }
+.dialog-body thead th { position: sticky; top: 0; background: var(--surface); padding-top: 12px; box-shadow: 0 1px 0 var(--line); }
+pre { background: var(--page); border-radius: 8px; padding: 12px 14px; overflow-x: auto; font: 13px/1.6 ui-monospace, Menlo, monospace; }
+@media (max-width: 600px) {
+  main { padding: 6px; }
+  #tools { margin-left: 0; }
+  #cols { display: none; } /* 휴대폰은 늘 한 열 */
+  .dialog-body { padding: 0 12px 12px; }
+  .dialog-body table { font-size: 11px; }
+  .dialog-body th { font-size: 11px; }
+  .dialog-body th, .dialog-body td { padding-right: 6px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div id="workspaces" class="group" role="group" aria-label="워크스페이스"></div>
+    <button class="link" id="add">+ 추가</button>
+    <div id="tools">
+      <div id="ranges" class="group" role="group" aria-label="그래프 기간">
+        <button class="tab" data-v="5m">5분</button>
+        <button class="tab" data-v="1h">1시간</button>
+        <button class="tab" data-v="24h">24시간</button>
+        <button class="tab" data-v="7d">7일</button>
+        <button class="tab" data-v="30d">30일</button>
+      </div>
+      <div id="cols" class="group" role="group" aria-label="한 줄에 놓을 서버 수">
+        <button class="tab" data-v="1">1열</button>
+        <button class="tab" data-v="2">2열</button>
+        <button class="tab" data-v="3">3열</button>
+        <button class="tab" data-v="4">4열</button>
+      </div>
+      <div id="themes" class="group" role="group" aria-label="배경 색">
+        <button type="button" data-theme="white" aria-label="라이트 · 흰색" title="라이트 · 흰색"></button>
+        <button type="button" data-theme="sky" aria-label="라이트 · 하늘" title="라이트 · 하늘"></button>
+        <button type="button" data-theme="cream" aria-label="라이트 · 크림" title="라이트 · 크림"></button>
+        <span></span>
+        <button type="button" data-theme="navy" aria-label="다크 · 남색" title="다크 · 남색"></button>
+        <button type="button" data-theme="charcoal" aria-label="다크 · 차콜" title="다크 · 차콜"></button>
+        <button type="button" data-theme="teal" aria-label="다크 · 청록" title="다크 · 청록"></button>
+      </div>
+    </div>
+  </header>
+  <p id="notice" class="alert" role="status" hidden></p>
+  <section id="servers"></section>
+</main>
+
+<dialog id="table" aria-labelledby="table-title">
+  <div class="dialog-head"><h2 id="table-title"></h2><button class="tab" data-close>닫기</button></div>
+  <div class="dialog-body" tabindex="0"><table>
+    <thead><tr><th>시각</th><th class="num">CPU</th><th class="num">메모리</th><th class="num">수신</th>
+      <th class="num">송신</th><th class="num">읽기</th><th class="num">쓰기</th></tr></thead>
+    <tbody></tbody></table></div>
+</dialog>
+<dialog id="help" aria-labelledby="help-title">
+  <div class="dialog-head"><h2 id="help-title">서버와 워크스페이스 추가</h2><button class="tab" data-close>닫기</button></div>
+  <div class="dialog-body">
+    <p>맥미니 터미널에서 실행하면 에이전트 설치까지 끝내고, 이 화면에 바로 나타납니다. 없는 워크스페이스 이름을 쓰면 새로 만듭니다.</p>
+    <pre>cd ~/Apps/oh-my-monitoring
+./omm add &lt;SSH 호스트&gt; -w &lt;워크스페이스&gt;
+./omm move &lt;SSH 호스트&gt; &lt;워크스페이스&gt;
+./omm remove &lt;SSH 호스트&gt;
+./omm list</pre>
+  </div>
+</dialog>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+// 서버에서 온 이름은 모두 textContent로만 넣는다.
+function el(tag, cls, ...kids) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  e.append(...kids.filter(k => k != null));
+  return e;
+}
+function svg(tag, attrs, text) {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+const UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
+function bytes(n) {
+  let i = 0;
+  while (n >= 1024 && i < UNITS.length - 1) { n /= 1024; i++; }
+  return (i === 0 || n >= 100 ? Math.round(n) : +n.toFixed(1)) + ' ' + UNITS[i];
+}
+const rate = n => bytes(n) + '/s';
+const percent = n => n.toFixed(1) + '%';
+function duration(s) {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d}일 ${h}시간` : h ? `${h}시간 ${m}분` : `${m}분`;
+}
+const clock = (t, sec) => new Date(t).toLocaleTimeString('ko-KR',
+  { hour: '2-digit', minute: '2-digit', second: sec ? '2-digit' : undefined, hour12: false });
+
+// 기간마다: 이름, 길이, 이보다 벌어지면 끊긴 것으로 보는 간격, 기록을 다시 받는 주기(없으면 새로 온 값을 이어 붙임)
+const RANGES = {
+  '5m': { name: '5분', span: 300e3, gap: 35e3 },
+  '1h': { name: '1시간', span: 3600e3, gap: 90e3 },
+  '24h': { name: '24시간', span: 86400e3, gap: 180e3, refetch: 60e3 },
+  '7d': { name: '7일', span: 7 * 86400e3, gap: 25 * 60e3, refetch: 600e3 },
+  '30d': { name: '30일', span: 30 * 86400e3, gap: 150 * 60e3, refetch: 600e3 },
+};
+/** 지금 기간에 맞는 시각 표기. 긴 기간은 날짜를 붙인다. */
+function stamp(t) {
+  const d = new Date(t), long = RANGES[range].span > 86400e3;
+  return (long ? `${d.getMonth() + 1}/${d.getDate()} ` : '') + clock(t, !RANGES[range].refetch);
+}
+// 고른 값은 이 브라우저에 기억한다. 저장이 막혀 있으면 이번 화면에만 적용한다.
+const saved = {
+  get(k) { try { return localStorage.getItem('omm-' + k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem('omm-' + k, v); } catch { /* 무시 */ } },
+};
+let range = RANGES[saved.get('range')] ? saved.get('range') : '1h';
+let layout = [], current = saved.get('workspace');
+const states = new Map(), panels = new Map();
+// 패널을 돌리는 맥미니의 시계. 보는 기기의 시계가 틀려도 그래프 시각이 어긋나지 않는다.
+let clockBase = Date.now(), clockAt = performance.now();
+const now = () => clockBase + performance.now() - clockAt;
+
+/* ---------- 그래프 ---------- */
+function niceMax(v) {
+  let unit = 1024;
+  while (v > unit * 1000) unit *= 1024;
+  return unit * [10, 20, 50, 100, 200, 500, 1000].find(s => v <= s * unit);
+}
+
+function makeChart(data, title, series, fmt, fixedMax) {
+  const vals = series.map(() => el('b', '', '–'));
+  const legend = el('div', 'legend', ...series.map((s, i) => {
+    const key = el('span', 'key');
+    key.style.background = `var(${s.color})`;
+    return el('span', '', series.length > 1 ? key : null, series.length > 1 ? s.name + ' ' : '지금 ', vals[i]);
+  }));
+  const root = svg('svg', { tabindex: 0, role: 'img', 'aria-label': title + ' 그래프. 좌우 화살표로 값을 볼 수 있습니다.' });
+  const tip = el('div', 'tip'), empty = el('div', 'empty', '데이터를 모으는 중입니다');
+  tip.hidden = true;
+  const card = el('div', 'card', el('div', 'chart-head' + (series.length > 1 ? ' pair' : ''), el('h3', '', title), legend), el('div', 'plot', root, empty, tip));
+
+  const R = 6, T = 6;
+  let hoverT = null, x0 = 0, W = 0, L = 0;
+
+  function nearest(t) {
+    const points = data.points;
+    let best = 0;
+    for (let i = 1; i < points.length; i++)
+      if (Math.abs(points[i][0] - t) < Math.abs(points[best][0] - t)) best = i;
+    return best;
+  }
+  function draw() {
+    const points = data.points;
+    W = root.clientWidth;
+    const H = root.clientHeight;
+    if (!W || !H) return;
+    const axes = H >= 60; // 낮은 칸에서는 축을 빼고 선만 그린다.
+    L = !axes ? 2 : fixedMax ? 36 : 58;
+    const B = axes ? 18 : 3;
+    const span = RANGES[range].span, pw = W - L - R, ph = H - T - B;
+    x0 = now() - span;
+    let peak = 0;
+    if (!fixedMax) for (const p of points) for (const s of series) peak = Math.max(peak, p[s.i]);
+    const max = fixedMax || niceMax(peak);
+    const X = t => L + (t - x0) / span * pw, Y = v => T + ph - Math.min(v, max) / max * ph;
+    const out = [];
+    for (const f of !axes ? [0] : ph < 60 ? [0, 1] : [0, .5, 1]) {
+      const y = Math.round(Y(max * f)) + .5;
+      out.push(svg('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: 'var(--line)' }));
+      if (axes) out.push(svg('text', { x: L - 6, y: y + 4, 'text-anchor': 'end' },
+        fixedMax ? max * f + '%' : f ? rate(max * f) : '0'));
+    }
+    const ticks = pw < 170 ? 1 : pw < 340 ? 2 : 4; // 좁은 칸에서는 시각이 겹치지 않게 줄인다.
+    for (let i = 0; axes && i <= ticks; i++)
+      out.push(svg('text', { x: L + pw * i / ticks, y: H - 4, 'text-anchor': i === 0 ? 'start' : i === ticks ? 'end' : 'middle' },
+        span > 86400e3 ? stamp(x0 + span * i / ticks).split(' ')[0] : clock(x0 + span * i / ticks, range === '5m')));
+    // 수집이 끊긴 구간은 잇지 않는다.
+    const { gap } = RANGES[range];
+    for (const s of series) {
+      let d = '', area = '', startX = 0, prev = null, lastX = 0;
+      const close = () => { if (prev !== null) area += `L${lastX} ${T + ph}L${startX} ${T + ph}Z`; };
+      for (const p of points) {
+        if (p[0] < x0) continue;
+        const x = X(p[0]).toFixed(1), y = Y(p[s.i]).toFixed(1);
+        if (prev === null || p[0] - prev > gap) {
+          close(); startX = x;
+          d += `M${x} ${y}h0`; area += `M${x} ${T + ph}L${x} ${y}`;
+        } else { d += `L${x} ${y}`; area += `L${x} ${y}`; }
+        prev = p[0]; lastX = x;
+      }
+      close();
+      if (series.length === 1) out.push(svg('path', { d: area, fill: `var(${s.color})`, 'fill-opacity': .1 }));
+      out.push(svg('path', { d, fill: 'none', stroke: `var(${s.color})`, 'stroke-width': 2,
+        'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    }
+    empty.hidden = points.length > 0;
+    const last = points[points.length - 1];
+    series.forEach((s, i) => { 
+      const [num, per] = (last ? fmt(last[s.i]) : '–').split('/');
+      vals[i].replaceChildren(num, per ? el('span', 'per', '/' + per) : '');
+    });
+
+    tip.hidden = hoverT === null || !points.length;
+    if (!tip.hidden) {
+      const p = points[nearest(hoverT)], x = Math.max(L, X(p[0]));
+      out.push(svg('line', { x1: x, x2: x, y1: T, y2: T + ph, stroke: 'var(--muted)' }));
+      for (const s of series) out.push(svg('circle', { cx: x, cy: Y(p[s.i]), r: 4, fill: `var(${s.color})`,
+        stroke: 'var(--surface)', 'stroke-width': 2 }));
+      tip.replaceChildren(el('div', 'muted', stamp(p[0])), ...series.map(s => {
+        const key = el('span', 'key');
+        key.style.background = `var(${s.color})`;
+        return el('div', '', key, el('b', '', fmt(p[s.i])), el('span', 'muted', s.name));
+      }));
+      const w = tip.offsetWidth;
+      tip.style.left = (x + 12 + w > W ? Math.max(0, x - 12 - w) : x + 12) + 'px';
+    }
+    root.replaceChildren(...out);
+  }
+  root.addEventListener('pointermove', e => {
+    const box = root.getBoundingClientRect();
+    hoverT = x0 + (e.clientX - box.left - L) / (W - L - R) * RANGES[range].span;
+    draw();
+  });
+  const clear = () => { hoverT = null; draw(); };
+  root.addEventListener('pointerleave', clear);
+  root.addEventListener('blur', clear);
+  root.addEventListener('focus', () => {
+    const points = data.points;
+    if (root.matches(':focus-visible') && points.length) { hoverT = points[points.length - 1][0]; draw(); }
+  });
+  root.addEventListener('keydown', e => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key], points = data.points;
+    if (!step || !points.length) return;
+    e.preventDefault();
+    const i = nearest(hoverT ?? points[points.length - 1][0]) + step;
+    hoverT = points[Math.max(0, Math.min(points.length - 1, i))][0];
+    draw();
+  });
+  return { card, draw };
+}
+
+/* ---------- 서버 패널 ---------- */
+const level = p => p >= 90 ? 'crit' : p >= 80 ? 'warn' : '';
+const levelText = p => p >= 90 ? '✕ 위험 ' : p >= 80 ? '▲ 주의 ' : '';
+/** 좁아지면 «위험» 같은 낱말은 숨기고 표시와 숫자만 남긴다. */
+const leveled = p => {
+  const [mark, word] = levelText(p).split(' ');
+  return mark ? [mark + ' ', el('span', 'word', word + ' '), percent(p)] : [percent(p)];
+};
+const healthy = c => c.state === 'running' && !c.status.includes('unhealthy');
+/** 모든 이름이 같은 말로 시작하면(예: myapp-) 그 부분은 제목에 한 번만 쓴다. */
+function commonPrefix(names) {
+  if (names.length < 2) return '';
+  let n = 0;
+  while (names.every(x => n < x.length && x[n] === names[0][n])) n++;
+  return names[0].slice(0, n).replace(/[^-_]*$/, '');
+}
+/* 자리가 모자랄수록 아래 단계로 간다. plot은 그래프 최소 높이, procs와 conts는 최소 줄 수.
+   0 전체, 1 카드 한 줄, 2 작은 카드, 3 디스크·컨테이너 요약, 4 프로세스 숨김, 5 축 없는 그래프 한 줄, 6 그래프 숨김, 7 한 줄 */
+const LEVELS = [
+  { plot: 120, procs: 8, conts: 6 }, { plot: 90, procs: 6, conts: 5 }, { plot: 44, procs: 3, conts: 2 },
+  { plot: 40, procs: 3 }, { plot: 24 }, { plot: 24 }, {}, {},
+];
+const MAX_PROCS = 12; // 에이전트가 늘 보내는 최소 개수
+const stateText = c => c.status.includes('unhealthy') ? '▲ 비정상' : c.state === 'running' ? '실행 중'
+  : c.state === 'restarting' ? '▲ 재시작 중' : c.state === 'paused' ? '일시 정지' : '■ 중지';
+const row = (...cells) => el('tr', '', ...cells);
+
+/** 연결 상태를 [종류, 문구, 자세한 이유]로. */
+function health(st) {
+  if (!st || (!st.connected && !st.error)) return ['', '연결 중', ''];
+  if (!st.connected) return ['bad', '연결 끊김', st.error + ' · 5초마다 다시 시도합니다.'];
+  const age = Math.round((now() - st.t) / 1000);
+  return age > 15 ? ['bad', `${age}초째 새 데이터 없음`, ''] : ['ok', '연결됨', ''];
+}
+
+function tile(label, value, note) {
+  return el('div', 'card tile', el('h3', 'muted', label),
+    el('div', 'figure', el('div', 'value', ...[value].flat()), el('div', 'note', note)));
+}
+
+function makePanel(host) {
+  const data = { points: [] };
+  let sample = null, name = null, sortKey = 'cpu', historyAt = 0, shape = '', procRows = 0, contRows = 0;
+
+  const title = el('h2', '', host), sys = el('div', 'sys line muted'), vitals = el('div', 'vitals line'), statusText = el('span');
+  const status = el('span', 'status', el('i'), statusText), error = el('p', 'alert line');
+  const tiles = el('div', 'tiles'), disks = el('div', 'disks'), containers = el('tbody'), procs = el('tbody');
+  const brief = el('div', 'card brief'), prefix = el('small');
+  const charts = [
+    makeChart(data, 'CPU 사용률', [{ name: 'CPU', i: 1, color: '--s1' }], percent, 100),
+    makeChart(data, '메모리 사용률', [{ name: '메모리', i: 2, color: '--s1' }], percent, 100),
+    makeChart(data, '네트워크', [{ name: '수신', i: 3, color: '--s1' }, { name: '송신', i: 4, color: '--s2' }], rate),
+    makeChart(data, '디스크 입출력', [{ name: '읽기', i: 5, color: '--s1' }, { name: '쓰기', i: 6, color: '--s2' }], rate),
+  ];
+  const sorts = [['cpu', 'CPU'], ['rss', '메모리']].map(([key, label]) => {
+    const b = el('button', 'sort', label);
+    b.onclick = () => { sortKey = key; renderProcs(); };
+    return { key, b };
+  });
+  const diskCard = el('div', 'card', el('h3', '', '디스크 용량'), disks);
+  const docker = el('div', 'card', el('h3', 'line', '컨테이너', prefix), el('table', '',
+    el('thead', '', row(el('th', '', '이름'), el('th', 'c-state', '상태'), el('th', 'num c-cpu', 'CPU'), el('th', 'num c-mem', '메모리'))),
+    containers));
+  const openTable = el('button', 'link open-table', el('span', 'long', '그래프 값을 '), '표로 보기');
+  openTable.onclick = () => showTable(title.textContent, data.points);
+  sorts[0].b.title = '코어 하나를 100%로 셉니다';
+  const chartArea = el('div', 'charts', ...charts.map(c => c.card));
+  const lists = el('div', 'lists', diskCard, docker,
+    el('div', 'card procs', el('h3', '', '프로세스'), el('table', '',
+      el('thead', '', row(el('th', '', '이름'), el('th', 'c-user', '사용자'), el('th', 'num pid c-pid', 'PID'),
+        el('th', 'num c-cpu', sorts[0].b), el('th', 'num c-mem', sorts[1].b))), procs)));
+  const root = el('article', 'panel', el('div', 'panel-head', title, sys, vitals, openTable, status), error, tiles, chartArea, brief, lists);
+  // 첫 값이 올 때까지 빈 칸을 보이지 않는다.
+  [vitals, openTable, tiles, chartArea, brief, lists].forEach(b => { b.hidden = true; });
+
+  /* 패널 크기에 맞는 가장 자세한 단계를 고르고, 남는 높이는 표의 줄 수를 늘린 뒤 그래프에 준다. */
+  // 그래프 풍선 도움말은 떠 있는 것이라 높이 계산에 넣지 않는다.
+  const fits = () => {
+    const last = [...root.children].findLast(e => e.offsetHeight);
+    return last.getBoundingClientRect().bottom <= root.getBoundingClientRect().bottom - 10;
+  };
+  function apply(level) {
+    const cfg = LEVELS[level];
+    root.dataset.level = level;
+    root.style.setProperty('--plot', (cfg.plot || 0) + 'px');
+    root.classList.toggle('tight', level >= 2);
+    root.classList.toggle('brief-only', level >= 3);
+    sys.hidden = level === 7;
+    vitals.hidden = level !== 7;
+    openTable.hidden = level === 7;
+    tiles.hidden = level === 7;
+    chartArea.hidden = level >= 6;
+    brief.hidden = level < 3 || level === 7;
+    lists.hidden = level >= 4;
+    diskCard.hidden = level >= 3;
+    docker.hidden = level >= 3 || !sample.containers;
+    procRows = cfg.procs || 0;
+    contRows = cfg.conts || 0;
+    renderRows();
+  }
+  function fit() {
+    if (!sample || !root.clientHeight) return;
+    let level = 0;
+    for (apply(0); !fits() && level < LEVELS.length - 1;) apply(++level);
+    const total = docker.hidden ? 0 : sample.containers.length;
+    for (let grown = !lists.hidden; grown;) {
+      grown = false;
+      if (contRows < total) { contRows++; renderRows(); if (fits()) grown = true; else { contRows--; renderRows(); } }
+      if (procRows < MAX_PROCS) {
+        procRows++; renderRows();
+        if (fits()) grown = true; else { procRows--; renderRows(); }
+      }
+    }
+    draw();
+  }
+  function renderRows() { renderProcs(); renderContainers(); }
+  function renderContainers() {
+    const all = sample?.containers;
+    if (!all) return;
+    const cut = commonPrefix(all.map(c => c.name)).length;
+    prefix.textContent = cut ? all[0].name.slice(0, cut) + '…' : '';
+    // 문제 있는 컨테이너가 줄 수에 밀려 숨지 않도록 앞에 둔다.
+    const list = [...all].sort((a, b) => healthy(a) - healthy(b)), rest = list.slice(contRows);
+    const bad = rest.filter(c => !healthy(c)).length;
+    containers.replaceChildren(...list.slice(0, contRows).map(c => {
+      const r = row(el('td', '', c.name.slice(cut)), el('td', '', stateText(c), el('small', 'raw', ' · ' + c.status)),
+        el('td', 'num', c.cpu == null ? '–' : percent(c.cpu)), el('td', 'num', c.mem == null ? '–' : bytes(c.mem)));
+      r.title = `${c.name} · ${c.status}`;
+      return r;
+    }));
+    if (rest.length) {
+      const td = el('td', 'muted', `외 ${rest.length}개 ` + (bad ? `(▲ ${bad}개 문제)` : '실행 중'));
+      td.colSpan = 4;
+      containers.append(row(td));
+    }
+  }
+  function renderProcs() {
+    sorts.forEach(s => s.b.setAttribute('aria-pressed', s.key === sortKey));
+    if (!sample) return;
+    const list = [...sample.procs].sort((a, b) => b[sortKey] - a[sortKey] || b.rss - a.rss).slice(0, procRows);
+    procs.replaceChildren(...list.map(p => row(el('td', '', p.name), el('td', 'muted', p.user),
+      el('td', 'num pid', String(p.pid)), el('td', 'num', percent(p.cpu)), el('td', 'num', bytes(p.rss)))));
+    // 프로세스가 적은 서버에서도 높이가 그대로이도록 빈 줄로 채운다.
+    while (procs.rows.length < procRows) procs.append(row(el('td')));
+  }
+  function renderTitle() { title.textContent = name || sample?.host || host; }
+  function render() {
+    const s = sample, m = s.mem, used = m.total - m.avail, memPct = used / m.total * 100;
+    renderTitle();
+    sys.textContent = `${s.os} · 커널 ${s.kernel} · 가동 ${duration(s.uptime)}`;
+    title.title = sys.title = `${title.textContent} · ${sys.textContent}`;
+    tiles.replaceChildren(
+      tile('CPU', leveled(s.cpu.pct), `입출력 대기 ${percent(s.cpu.iowait)} · 스틸 ${percent(s.cpu.steal)}`),
+      tile('메모리', leveled(memPct), `${bytes(used)} / ${bytes(m.total)}`),
+      tile('부하(1분)', s.load[0].toFixed(2), `5분 ${s.load[1].toFixed(2)} · 15분 ${s.load[2].toFixed(2)} · 코어 ${s.cpu.cores.length}개`),
+      tile('스왑', m.swap_total ? bytes(m.swap_total - m.swap_free) : '없음', m.swap_total ? `전체 ${bytes(m.swap_total)}` : '설정되지 않음'),
+    );
+    const mounts = s.disks.map(d => ({ ...d, pct: d.used / (d.used + d.avail) * 100 }));
+    disks.replaceChildren(...mounts.flatMap(d => {
+      const bar = el('div', 'bar ' + level(d.pct), el('i')), mount = el('span', 'line', d.mount);
+      bar.firstChild.style.width = d.pct + '%';
+      mount.title = `${d.mount} · 전체 ${bytes(d.total)} 중 ${bytes(d.used)} 사용, ${bytes(d.avail)} 남음`;
+      return [mount, bar, el('span', 'num', levelText(d.pct) + percent(d.pct)), 
+        el('span', 'num muted', bytes(d.avail) + ' 남음 / ', el('span', 'word', '전체 '), el('span', 'total', bytes(d.total)))];
+    }));
+    const byUse = [...mounts].sort((a, b) => b.pct - a.pct), bad = (s.containers || []).filter(c => !healthy(c));
+    brief.replaceChildren(
+      el('span', 'line', el('span', 'muted', '디스크 '), 
+        ...byUse.flatMap((d, i) => [`${i ? ' · ' : ''}${d.mount} ${levelText(d.pct)}${percent(d.pct)}`, el('span', 'raw muted', ` (${bytes(d.total)})`)])),
+      s.containers && el('span', 'line', el('span', 'muted', '컨테이너 '),
+        bad.length ? `▲ ${bad.length}개 문제: ${bad.map(c => c.name).join(', ')}` : `${s.containers.length}개 모두 실행 중`) || '');
+    brief.title = byUse.map(d => `${d.mount} 전체 ${bytes(d.total)} 중 ${percent(d.pct)} 사용`).join('\n');
+    vitals.textContent = `CPU ${levelText(s.cpu.pct)}${percent(s.cpu.pct)} · 메모리 ${levelText(memPct)}${percent(memPct)} · 부하 ${s.load[0].toFixed(2)}`
+      + (byUse[0] ? ` · 디스크 ${levelText(byUse[0].pct)}${percent(byUse[0].pct)}` : '')
+      + (bad.length ? ` · ▲ 컨테이너 ${bad.length}개 문제` : '');
+    renderRows();
+    const now = `${s.disks.length}/${s.containers?.length}`;
+    if (now !== shape || !fits()) { shape = now; fit(); }
+  }
+  const draw = () => charts.forEach(c => c.draw());
+  function refreshStatus() {
+    const [kind, text, why] = health(states.get(host));
+    status.dataset.s = kind;
+    statusText.textContent = text;
+    error.textContent = error.title = status.title = why;
+    if (error.hidden === !!why) { error.hidden = !why; fit(); }
+  }
+  async function loadHistory() {
+    const asked = range;
+    historyAt = performance.now();
+    try {
+      const r = await fetch(`/api/history?host=${host}&range=${asked}`, { signal: AbortSignal.timeout(5000) });
+      if (r.ok && asked === range) data.points = await r.json();
+    } catch { /* 다음 표본이 올 때 다시 받는다. */ }
+    draw();
+  }
+  function receive(st) {
+    refreshStatus();
+    if (!st.sample) return;
+    sample = st.sample;
+    render();
+    const points = data.points, last = points.length ? points[points.length - 1][0] : 0;
+    const waited = performance.now() - historyAt;
+    if (RANGES[range].refetch) { if (waited > RANGES[range].refetch) return void loadHistory(); }
+    else if (st.t - last > 12e3) { if (waited > 2e3) return void loadHistory(); }
+    else if (st.t > last) {
+      const m = sample.mem;
+      points.push([st.t, sample.cpu.pct, (m.total - m.avail) / m.total * 100,
+        sample.net.rx, sample.net.tx, sample.io.read, sample.io.write]);
+      while (points.length && points[0][0] < st.t - RANGES[range].span) points.shift();
+    }
+    draw();
+  }
+  error.hidden = true;
+  refreshStatus();
+  loadHistory();
+  new ResizeObserver(fit).observe(root); // 창 크기, 열 수, 서버 수가 바뀌면 다시 맞춘다.
+  return { root, receive, draw, loadHistory, refreshStatus, setName(n) { name = n; renderTitle(); } };
+}
+
+/* ---------- 표 모달 ---------- */
+function showTable(name, points) {
+  const step = Math.max(1, Math.ceil(points.length / 300)), rows = [];
+  for (let i = points.length - 1; i >= 0; i -= step) {
+    const p = points[i];
+    rows.push(row(el('td', '', stamp(p[0])),
+      ...p.slice(1).map((v, k) => el('td', 'num', k < 2 ? percent(v) : rate(v)))));
+  }
+  $('table-title').textContent = `${name} · 최근 ${RANGES[range].name}`;
+  $('table').querySelector('tbody').replaceChildren(...rows);
+  $('table').showModal();
+  $('table').querySelector('.dialog-body').scrollTop = 0;
+}
+document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', e => {
+  if (e.target === d || 'close' in e.target.dataset) d.close(); // 바깥을 눌러도 닫힌다.
+}));
+$('add').onclick = () => $('help').showModal();
+
+/* ---------- 워크스페이스와 배치 ---------- */
+const press = (group, v) => $(group).querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === v));
+const workspace = () => layout.find(w => w.name === current) || layout[0];
+
+function renderTabs() {
+  let down = 0;
+  $('workspaces').querySelectorAll('button').forEach((b, i) => {
+    const w = layout[i], bad = w.servers.filter(s => health(states.get(s.host))[0] === 'bad').length;
+    down += bad;
+    b.lastElementChild.textContent = bad ? `▲ ${bad}대 문제` : `${w.servers.length}대`;
+  });
+  document.title = (down ? `▲ ${down}대 문제 · ` : '') + '서버 모니터링';
+}
+function renderColumns() {
+  const w = workspace();
+  if (!w) return;
+  // 고른 적이 없으면 서버 수에 맞춘다. 창이 좁으면 한 칸이 300px 밑으로 가지 않게 줄인다.
+  const want = +saved.get('cols:' + w.name) || Math.min(4, Math.max(1, w.servers.length));
+  const fit = Math.max(1, Math.floor(innerWidth / 310));
+  $('servers').style.gridTemplateColumns = `repeat(${Math.min(want, fit)}, minmax(0, 1fr))`;
+  press('cols', String(want));
+}
+function renderWorkspace() {
+  const w = workspace();
+  press('workspaces', w?.name);
+  const hosts = w ? w.servers.map(s => s.host) : [];
+  for (const h of panels.keys()) if (!hosts.includes(h)) panels.delete(h);
+  renderColumns();
+  const fresh = hosts.filter(h => !panels.has(h));
+  fresh.forEach(h => panels.set(h, makePanel(h)));
+  $('servers').replaceChildren(...(hosts.length ? w.servers.map(s => {
+    panels.get(s.host).setName(s.name);
+    return panels.get(s.host).root;
+  }) : [el('p', 'muted', '아직 서버가 없습니다. 위의 «+ 추가»에서 방법을 볼 수 있습니다.')]));
+  fresh.forEach(h => { if (states.has(h)) panels.get(h).receive(states.get(h)); });
+}
+function receiveLayout(l) {
+  layout = l.workspaces;
+  $('notice').hidden = !l.error;
+  $('notice').textContent = l.error ? 'servers.json을 읽지 못해 이전 구성을 유지합니다. ' + l.error : '';
+  const hosts = new Set(layout.flatMap(w => w.servers.map(s => s.host)));
+  for (const h of states.keys()) if (!hosts.has(h)) states.delete(h);
+  $('workspaces').replaceChildren(...layout.map(w => {
+    const b = el('button', 'tab', w.name, el('small', 'muted'));
+    b.dataset.v = w.name;
+    b.onclick = () => { current = w.name; saved.set('workspace', w.name); renderWorkspace(); };
+    return b;
+  }));
+  renderWorkspace();
+  renderTabs();
+}
+function setRange(r) {
+  range = r;
+  saved.set('range', r);
+  press('ranges', r);
+  panels.forEach(p => p.loadHistory());
+}
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $('themes').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.theme === t));
+}
+$('ranges').addEventListener('click', e => { if (e.target.dataset.v) setRange(e.target.dataset.v); });
+$('cols').addEventListener('click', e => {
+  if (!e.target.dataset.v || !workspace()) return;
+  saved.set('cols:' + workspace().name, e.target.dataset.v);
+  renderColumns();
+});
+$('themes').addEventListener('click', e => {
+  if (!e.target.dataset.theme) return;
+  setTheme(e.target.dataset.theme);
+  saved.set('theme', e.target.dataset.theme);
+});
+addEventListener('resize', renderColumns);
+
+/* ---------- 데이터 받기 ---------- */
+let stream = null;
+function connect() {
+  stream?.close();
+  stream = new EventSource('/api/stream');
+  stream.addEventListener('layout', e => receiveLayout(JSON.parse(e.data)));
+  stream.onmessage = e => {
+    const st = JSON.parse(e.data);
+    clockBase = st.now;
+    clockAt = performance.now();
+    states.set(st.host, st);
+    panels.get(st.host)?.receive(st);
+  };
+  // 끊기면 브라우저가 2초 뒤 스스로 다시 접속한다. 다시 붙으면 layout이 먼저 와서 이 문구를 지운다.
+  stream.onerror = () => {
+    $('notice').hidden = false;
+    $('notice').textContent = '맥미니의 모니터링 패널이 응답하지 않습니다. 다시 접속하는 중입니다.';
+  };
+}
+// 보이지 않는 탭은 받기를 멈추고, 돌아오면 빠진 구간을 기록에서 채운다.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { stream?.close(); stream = null; } else connect();
+});
+// 값이 오지 않아도 멈춘 서버를 알아채도록 상태 문구는 따로 갱신한다.
+setInterval(() => { panels.forEach(p => p.refreshStatus()); renderTabs(); }, 1000);
+press('ranges', range);
+setTheme(document.documentElement.dataset.theme);
+if (!document.hidden) connect();
+</script>
+</body>
+</html>

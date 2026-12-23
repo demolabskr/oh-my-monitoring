@@ -1,0 +1,4 @@
+bin/
+servers.json
+servers.json.new
+.DS_Store
