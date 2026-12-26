@@ -1,6 +1,6 @@
 # oh-my-monitoring
 
-리눅스 서버 여러 대의 상태를 맥 한 대에서 보는 아주 가벼운 모니터링 도구입니다. Rust로 만들었습니다.
+리눅스 서버 여러 대와 맥 자신의 상태를 맥 한 대에서 보는 아주 가벼운 모니터링 도구입니다. Rust로 만들었습니다.
 
 - **서버에서 혼자 기록합니다.** 에이전트는 systemd 서비스로 돌며 1분 평균을 30일 동안 서버에 남깁니다. 재부팅해도 자동으로 켜집니다.
 - **화면을 볼 때만 데이터를 받습니다.** 브라우저를 열면 패널이 접속해 밀린 기록을 한 번에 받고, 3초마다 실시간 값을 이어 받습니다. 화면을 닫으면 연결을 끊습니다.
@@ -22,7 +22,7 @@
 
 | 폴더 | 내용 |
 |---|---|
-| `agent/` | 서버의 수집 에이전트. `/proc`, cgroup, 도커 소켓을 읽습니다. |
+| `agent/` | 수집 에이전트. 리눅스에서는 `/proc`, cgroup, 도커 소켓을, 맥에서는 시스템 함수와 `ps`, 도커 소켓을 읽습니다. |
 | `panel/` | 맥에서 도는 패널과 웹 화면(`panel/src/index.html`) |
 | `record/` | 에이전트와 패널이 함께 쓰는 기록 형식 |
 | `omm` | 서버와 워크스페이스를 관리하는 명령 |
@@ -47,6 +47,14 @@
 ./omm remove <SSH 호스트>
 ./omm list
 ```
+
+패널이 도는 맥 자신은 `localhost`라는 이름으로 추가합니다. SSH를 거치지 않고, systemd 대신 launchd 서비스(`com.dev.oh-my-monitoring.agent`)로 등록합니다.
+
+```sh
+./omm add localhost -w <워크스페이스> -n <화면 이름>
+```
+
+맥의 메모리 사용량은 활성 상태 보기의 «사용된 메모리»처럼 앱, 고정, 압축을 더한 값입니다. 입출력 대기와 스틸은 macOS에 없어 사용자·시스템 비율을 대신 보여 줍니다.
 
 구성은 `servers.json`에 있습니다. 실제 서버 이름이 들어가므로 저장소에는 올리지 않으며, 첫 `./omm add` 때 만들어집니다. 직접 고쳐도 되고, 패널이 2초 안에 스스로 반영합니다.
 
@@ -101,6 +109,10 @@ journalctl --user -u omm-agent
 # 서버에서 지우기(기록 포함)
 systemctl --user disable --now omm-agent
 rm -r ~/.config/systemd/user/omm-agent.service ~/.local/bin/omm-agent ~/.local/state/omm-agent
+
+# 맥 자신을 추가했다면, 맥에서 에이전트 지우기(기록 포함)
+launchctl bootout gui/$(id -u)/com.dev.oh-my-monitoring.agent
+rm -r ~/Library/LaunchAgents/com.dev.oh-my-monitoring.agent.plist ~/.local/bin/omm-agent ~/.local/state/omm-agent
 
 # 맥에서 패널 끄고 지우기
 launchctl bootout gui/$(id -u)/com.dev.oh-my-monitoring

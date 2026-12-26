@@ -144,6 +144,9 @@ struct Workspace {
     servers: Vec<(String, Option<String>)>,
 }
 
+/// 패널이 도는 이 맥 자신. SSH를 거치지 않고 에이전트를 바로 실행한다.
+const THIS_MAC: &str = "localhost";
+
 /// SSH 호스트는 명령 인자와 주소창에 그대로 들어가므로 쓸 수 있는 글자를 제한한다.
 fn valid_host(h: &str) -> bool {
     !h.is_empty()
@@ -355,19 +358,28 @@ struct Collector {
 impl Collector {
     /// since 뒤의 기록과 실시간 값을 연결이 끝날 때까지 받는다. 끝난 이유를 돌려준다.
     fn collect_once(&self, since: u64) -> String {
-        let child = Command::new("/usr/bin/ssh")
-            .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
-            .args(["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"])
-            // 매번 거의 같은 글자가 오므로 압축하면 전송량이 10분의 1로 준다.
-            .args(["-o", "Compression=yes"])
-            .args(["--", &self.host, &format!("exec {} stream {since}", self.agent)])
+        let run = format!("exec {} stream {since}", self.agent);
+        let mut command;
+        if self.host == THIS_MAC {
+            command = Command::new("/bin/sh");
+            command.args(["-c", &run]);
+        } else {
+            command = Command::new("/usr/bin/ssh");
+            command
+                .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+                .args(["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"])
+                // 매번 거의 같은 글자가 오므로 압축하면 전송량이 10분의 1로 준다.
+                .args(["-o", "Compression=yes"])
+                .args(["--", &self.host, &run]);
+        }
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
         let mut child = match child {
             Ok(c) => c,
-            Err(e) => return format!("ssh를 실행하지 못했습니다: {e}"),
+            Err(e) => return format!("에이전트에 접속하는 명령을 실행하지 못했습니다: {e}"),
         };
         let stderr = child.stderr.take().expect("stderr는 파이프로 열었다");
         let last_error = thread::spawn(move || {

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """서버와 워크스페이스를 관리한다. servers.json을 고치면 패널이 2초 안에 스스로 반영한다."""
-import argparse, json, os, re, subprocess, sys
+import argparse, json, os, plistlib, re, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.path.join(ROOT, "servers.json")
 TARGET = "x86_64-unknown-linux-musl"
-BINARY = f"/Volumes/Backups/insights-video-maker/build/oh-my-monitoring/target/{TARGET}/release/omm-agent"
+OUT = "/Volumes/Backups/insights-video-maker/build/oh-my-monitoring/target"
+BINARY = f"{OUT}/{TARGET}/release/omm-agent"
+THIS_MAC = "localhost"  # 패널이 도는 이 맥 자신. SSH 없이 launchd 서비스로 설치한다.
 # 돌고 있는 파일은 덮어쓸 수 없으므로 새 이름으로 올린 뒤 바꿔 넣는다.
 UPLOAD = ("mkdir -p ~/.local/bin && cat > ~/.local/bin/omm-agent.new && chmod 755 ~/.local/bin/omm-agent.new"
           " && mv ~/.local/bin/omm-agent.new ~/.local/bin/omm-agent")
@@ -18,6 +20,11 @@ ENABLE = ("mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/omm-a
           " && systemctl --user restart omm-agent && sleep 1 && systemctl --user is-active --quiet omm-agent")
 REMOVE = ("systemctl --user disable --now omm-agent; rm -r ~/.config/systemd/user/omm-agent.service"
           " ~/.local/bin/omm-agent ~/.local/state/omm-agent")
+
+MAC_LABEL = "com.dev.oh-my-monitoring.agent"
+MAC_PLIST = os.path.expanduser(f"~/Library/LaunchAgents/{MAC_LABEL}.plist")
+MAC_REMOVE = (f"launchctl bootout gui/$(id -u)/{MAC_LABEL}; rm -r ~/Library/LaunchAgents/{MAC_LABEL}.plist"
+              " ~/.local/bin/omm-agent ~/.local/state/omm-agent")
 
 
 def load():
@@ -57,13 +64,46 @@ def ssh(host, command, **kw):
                           capture_output=True, timeout=60, **kw)
 
 
-def build():
-    subprocess.run([os.path.join(ROOT, "cargo.sh"), "build", "--release", "-p", "omm-agent", "--target", TARGET],
-                   check=True)
+def build(hosts):
+    cargo = [os.path.join(ROOT, "cargo.sh"), "build", "--release", "-p", "omm-agent"]
+    if THIS_MAC in hosts:
+        subprocess.run(cargo, check=True)
+    if set(hosts) - {THIS_MAC}:
+        subprocess.run(cargo + ["--target", TARGET], check=True)
+
+
+def install_this_mac():
+    """install과 같은 일을 이 맥에 한다."""
+    agent = os.path.expanduser("~/.local/bin/omm-agent")
+    log = os.path.expanduser("~/Library/Logs/oh-my-monitoring/agent.log")
+    for path in (agent, log, MAC_PLIST):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        with open(f"{OUT}/release/omm-agent", "rb") as f:
+            subprocess.run(["/bin/sh", "-c", UPLOAD], stdin=f, check=True)
+        r = subprocess.run(["/bin/sh", "-c", f"sleep 2 | ~/.local/bin/omm-agent stream {2**53} | head -n 1"],
+                           capture_output=True, timeout=60)
+        json.loads(r.stdout)
+    except subprocess.TimeoutExpired:
+        return "에이전트가 60초 안에 응답하지 않았습니다."
+    except ValueError:
+        return "에이전트를 설치했지만 값이 나오지 않습니다: " + r.stderr.decode().strip()
+    with open(MAC_PLIST, "wb") as f:
+        plistlib.dump({"Label": MAC_LABEL, "ProgramArguments": [agent, "record"], "RunAtLoad": True,
+                       "KeepAlive": True, "Nice": 10, "StandardOutPath": log, "StandardErrorPath": log}, f)
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["launchctl", "bootout", f"{domain}/{MAC_LABEL}"], capture_output=True)
+    time.sleep(1)
+    r = subprocess.run(["launchctl", "bootstrap", domain, MAC_PLIST], capture_output=True)
+    if r.returncode:
+        return "에이전트를 설치했지만 서비스로 등록하지 못했습니다: " + r.stderr.decode().strip()
+    return None
 
 
 def install(host):
     """에이전트를 올려 값이 나오는지 확인하고 서비스로 등록한다. 문제가 있으면 이유를 돌려준다."""
+    if host == THIS_MAC:
+        return install_this_mac()
     try:
         r = ssh(host, "uname -sm")
         kind = r.stdout.decode().strip()
@@ -91,7 +131,7 @@ def main():
     p = argparse.ArgumentParser(prog="./omm", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True, metavar="명령")
     a = sub.add_parser("add", help="에이전트를 설치하고 서버를 추가한다")
-    a.add_argument("host", help="SSH 호스트(~/.ssh/config의 이름)")
+    a.add_argument("host", help="SSH 호스트(~/.ssh/config의 이름). 이 맥 자신은 localhost")
     a.add_argument("-w", "--workspace", help="넣을 워크스페이스(없으면 새로 만든다, 생략하면 첫 번째)")
     a.add_argument("-n", "--name", help="화면에 쓸 이름(생략하면 서버의 호스트 이름)")
     m = sub.add_parser("move", help="서버를 다른 워크스페이스로 옮긴다")
@@ -113,7 +153,7 @@ def main():
         return
     if o.cmd == "agent":
         hosts = o.host or [s["host"] for w in config["workspaces"] for s in w["servers"]]
-        build()
+        build(hosts)
         failed = False
         for host in hosts:
             error = install(host)
@@ -127,7 +167,7 @@ def main():
             sys.exit(f"이미 «{w['name']}»에 있습니다. 옮기려면: ./omm move {o.host} <워크스페이스>")
         if not re.fullmatch(r"[A-Za-z0-9._@:/][A-Za-z0-9._@:/-]*", o.host):
             sys.exit(f"쓸 수 없는 SSH 호스트입니다: {o.host}")
-        build()
+        build([o.host])
         error = install(o.host)
         if error:
             sys.exit(f"{o.host}: {error}")
@@ -145,7 +185,8 @@ def main():
             workspace(config, o.workspace)["servers"].append(s)
             print(f"{o.host}을(를) «{o.workspace}»(으)로 옮겼습니다.")
         else:
-            print(f"{o.host}을(를) 뺐습니다. 서버의 서비스와 기록까지 지우려면:\n  ssh {o.host} '{REMOVE}'")
+            command = MAC_REMOVE if o.host == THIS_MAC else f"ssh {o.host} '{REMOVE}'"
+            print(f"{o.host}을(를) 뺐습니다. 서버의 서비스와 기록까지 지우려면:\n  {command}")
         if not w["servers"] and len(config["workspaces"]) > 1:
             config["workspaces"].remove(w)
             print(f"빈 워크스페이스 «{w['name']}»을(를) 지웠습니다.")

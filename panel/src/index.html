@@ -590,7 +590,9 @@ function makePanel(host) {
     sys.textContent = `${s.os} · 커널 ${s.kernel} · 가동 ${duration(s.uptime)}`;
     title.title = sys.title = `${title.textContent} · ${sys.textContent}`;
     tiles.replaceChildren(
-      tile('CPU', leveled(s.cpu.pct), `입출력 대기 ${percent(s.cpu.iowait)} · 스틸 ${percent(s.cpu.steal)}`),
+      tile('CPU', leveled(s.cpu.pct), s.cpu.iowait == null // macOS에는 입출력 대기와 스틸이 없다.
+        ? `사용자 ${percent(s.cpu.user)} · 시스템 ${percent(s.cpu.system)}`
+        : `입출력 대기 ${percent(s.cpu.iowait)} · 스틸 ${percent(s.cpu.steal)}`),
       tile('메모리', leveled(memPct), `${bytes(used)} / ${bytes(m.total)}`),
       tile('부하(1분)', s.load[0].toFixed(2), `5분 ${s.load[1].toFixed(2)} · 15분 ${s.load[2].toFixed(2)} · 코어 ${s.cpu.cores.length}개`),
       tile('스왑', m.swap_total ? bytes(m.swap_total - m.swap_free) : '없음', m.swap_total ? `전체 ${bytes(m.swap_total)}` : '설정되지 않음'),
