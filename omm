@@ -171,6 +171,7 @@ def main():
         error = install(o.host)
         if error:
             sys.exit(f"{o.host}: {error}")
+        config = load()  # 설치하는 동안 화면에서 배치를 바꿨을 수 있다.
         s = {"host": o.host}
         if o.name:
             s["name"] = o.name

@@ -1,4 +1,4 @@
 bin/
 servers.json
-servers.json.new
+servers.json.*
 .DS_Store

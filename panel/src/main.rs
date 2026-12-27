@@ -26,6 +26,7 @@ const CONFIG_CHECK: Duration = Duration::from_secs(2);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const EVENT_STREAM: &str = "text/event-stream";
 const MAX_CONNECTIONS: usize = 64;
+const MAX_REQUEST: usize = 65_536;
 
 #[derive(Default)]
 struct State {
@@ -177,6 +178,60 @@ fn parse_config(text: &str) -> Result<Vec<Workspace>, String> {
             Ok(Workspace { name: name.into(), servers: servers.collect::<Result<_, _>>()? })
         })
         .collect()
+}
+
+/// 화면에서 고친 배치를 설정에 적용한 새 글을 만든다. 자리만 바꿀 수 있고 서버를 더하거나 뺄 수는 없다.
+/// 화면에는 로그인이 없으므로, 접속할 SSH 대상을 여기서 바꿀 수 있으면 안 된다.
+fn rearrange(config: &str, wanted: &str) -> Result<String, (&'static str, String)> {
+    let bad = |e: &str| ("400 Bad Request", e.to_string());
+    let changed = || ("409 Conflict", "그사이 서버 구성이 바뀌었습니다. 창을 닫고 다시 열어 주세요.".to_string());
+    parse_config(config).map_err(|e| ("409 Conflict", format!("servers.json을 먼저 고쳐야 합니다. {e}")))?;
+    let mut config: Value = serde_json::from_str(config).map_err(|_| changed())?;
+    let wanted: Value = serde_json::from_str(wanted).map_err(|_| bad("JSON 형식이 아닙니다."))?;
+    let wanted = wanted["workspaces"].as_array().ok_or_else(|| bad("workspaces 목록이 없습니다."))?;
+
+    // 이름이나 직접 적어 둔 다른 항목이 사라지지 않게 원래 값을 그대로 옮긴다.
+    let (mut spaces, mut servers) = (HashMap::new(), HashMap::new());
+    for mut w in config["workspaces"].as_array_mut().map(std::mem::take).unwrap_or_default() {
+        for s in w["servers"].as_array_mut().map(std::mem::take).unwrap_or_default() {
+            servers.insert(s["host"].as_str().unwrap_or("").to_string(), s);
+        }
+        spaces.insert(w["name"].as_str().unwrap_or("").to_string(), w);
+    }
+    let mut result = vec![];
+    for w in wanted {
+        let name = w["name"].as_str().unwrap_or("").trim();
+        if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+            return Err(bad("워크스페이스 이름은 1~40자로 써 주세요."));
+        }
+        let hosts = w["hosts"].as_array().ok_or_else(|| bad("hosts 목록이 없습니다."))?;
+        let list = hosts.iter().map(|h| h.as_str().and_then(|h| servers.remove(h)).ok_or_else(changed));
+        let list = list.collect::<Result<Vec<_>, _>>()?;
+        if !list.is_empty() {
+            // from은 이름을 바꾸기 전의 이름이다.
+            let mut space = spaces.remove(w["from"].as_str().unwrap_or(name)).unwrap_or_else(|| json!({}));
+            space["name"] = name.into();
+            space["servers"] = list.into();
+            result.push(space);
+        }
+    }
+    if !servers.is_empty() {
+        return Err(changed());
+    }
+    config["workspaces"] = result.into();
+    let text = format!("{config:#}\n");
+    parse_config(&text).map_err(|e| bad(&e))?;
+    Ok(text)
+}
+
+fn save_layout(path: &str, wanted: &str) -> Result<(), (&'static str, String)> {
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = |e: std::io::Error| ("500 Internal Server Error", format!("servers.json을 고치지 못했습니다: {e}"));
+    let text = rearrange(&std::fs::read_to_string(path).map_err(failed)?, wanted)?;
+    // 쓰다가 멈춰도 설정이 반쪽만 남지 않게 새 파일로 쓴 뒤 바꿔 넣는다.
+    let new = format!("{path}.web");
+    std::fs::write(&new, text).and_then(|_| std::fs::rename(&new, path)).map_err(failed)
 }
 
 // ---------- 공유 상태 ----------
@@ -484,20 +539,30 @@ fn respond(
     state: &Shared,
     bind: &str,
     data: Option<&Path>,
+    config: &str,
     request: &str,
 ) -> (&'static str, &'static str, Vec<u8>) {
     const TEXT: &str = "text/plain; charset=utf-8";
     const JSON: &str = "application/json";
-    let mut lines = request.lines();
+    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
+    let mut lines = head.lines();
     let mut first = lines.next().unwrap_or("").split_whitespace();
     let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
     // 다른 사이트가 도메인을 이 주소로 돌려 몰래 읽는 것(DNS 리바인딩)을 막는다.
-    let host = lines
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v.trim());
-    if host != Some(bind) {
+    let headers: Vec<_> = lines.filter_map(|l| l.split_once(':')).collect();
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+    if header("host") != Some(bind) {
         return ("403 Forbidden", TEXT, format!("http://{bind} 로 접속하세요.\n").into());
+    }
+    if (method, target) == ("POST", "/api/layout") {
+        // 다른 사이트가 이 화면을 보는 브라우저를 시켜 배치를 바꾸는 것(CSRF)을 막는다.
+        if header("origin").and_then(|o| o.strip_prefix("http://")) != Some(bind) {
+            return ("403 Forbidden", TEXT, "이 화면에서만 배치를 바꿀 수 있습니다.\n".into());
+        }
+        return match save_layout(config, body) {
+            Ok(()) => ("200 OK", TEXT, "저장했습니다.\n".into()),
+            Err((status, why)) => (status, TEXT, why.into()),
+        };
     }
     if method != "GET" {
         return ("405 Method Not Allowed", TEXT, "GET만 받습니다.\n".into());
@@ -578,24 +643,34 @@ fn push_events(stream: &mut TcpStream, state: &Shared) -> std::io::Result<()> {
     }
 }
 
+/// 머리글과, Content-Length만큼의 본문이 모두 왔는지
+fn complete(request: &[u8]) -> bool {
+    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+    let head = String::from_utf8_lossy(&request[..end]);
+    let length = head.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let length = length.and_then(|(_, v)| v.trim().parse::<usize>().ok()).unwrap_or(0);
+    request.len() - end - 4 >= length
+}
+
 fn serve(
     mut stream: TcpStream,
     state: &Shared,
     bind: &str,
     data: Option<&Path>,
+    config: &str,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut request = Vec::new();
     let mut buf = [0u8; 2048];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+    while !complete(&request) {
         let n = stream.read(&mut buf)?;
-        if n == 0 || request.len() > 16_384 {
+        if n == 0 || request.len() > MAX_REQUEST {
             return Ok(());
         }
         request.extend_from_slice(&buf[..n]);
     }
-    let (status, kind, body) = respond(state, bind, data, &String::from_utf8_lossy(&request));
+    let (status, kind, body) = respond(state, bind, data, config, &String::from_utf8_lossy(&request));
     if kind == EVENT_STREAM {
         return push_events(&mut stream, state);
     }
@@ -638,11 +713,11 @@ fn main() {
 
     let state = Shared::default();
     thread::spawn({
-        let (state, data) = (state.clone(), data.clone());
+        let (state, data, config) = (state.clone(), data.clone(), config.clone());
         move || watch_config(state, config, agent.into(), data)
     });
 
-    let bind: Arc<str> = bind.into();
+    let (bind, config): (Arc<str>, Arc<str>) = (bind.into(), config.into());
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
@@ -654,8 +729,9 @@ fn main() {
             continue;
         }
         let (state, bind, data, active) = (state.clone(), bind.clone(), data.clone(), active.clone());
+        let config = config.clone();
         thread::spawn(move || {
-            let _ = serve(stream, &state, &bind, data.as_deref());
+            let _ = serve(stream, &state, &bind, data.as_deref(), &config);
             active.fetch_sub(1, Ordering::Relaxed);
         });
     }
@@ -727,6 +803,40 @@ mod tests {
         assert!(parse_config("{").is_err());
     }
 
+    #[test]
+    fn web_can_only_rearrange_known_servers() {
+        let file = r#"{"workspaces":[{"name":"가","메모":1,"servers":[{"host":"a","name":"웹"},{"host":"b"}]},{"name":"나","servers":[{"host":"c"}]}]}"#;
+        let to = |w: &str| rearrange(file, &format!(r#"{{"workspaces":[{w}]}}"#));
+        // 순서를 바꾸고, 새 워크스페이스로 분리하고, 비게 된 «나»는 없앤다.
+        let text = to(r#"{"name":"가","hosts":["c","a"]},{"name":"나","hosts":[]},{"name":" 새것 ","hosts":["b"]}"#).unwrap();
+        let names: Vec<_> = parse_config(&text).unwrap().into_iter().map(|w| (w.name, w.servers)).collect();
+        assert_eq!(names[0], ("가".into(), vec![("c".into(), None), ("a".into(), Some("웹".into()))]));
+        assert_eq!(names[1], ("새것".into(), vec![("b".into(), None)]));
+        assert_eq!(names.len(), 2);
+        assert!(text.contains("메모"));
+        // 두 이름을 맞바꿔도 직접 적어 둔 항목은 원래 워크스페이스를 따라간다.
+        let text = to(r#"{"from":"가","name":"나","hosts":["a","b"]},{"from":"나","name":"가","hosts":["c"]}"#).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((&v["workspaces"][0]["name"], &v["workspaces"][0]["메모"]), (&json!("나"), &json!(1)));
+        assert_eq!((&v["workspaces"][1]["name"], &v["workspaces"][1]["메모"]), (&json!("가"), &Value::Null));
+
+        let status = |w: &str| to(w).unwrap_err().0;
+        assert_eq!(status(r#"{"name":"가","hosts":["a","b","c","evil"]}"#), "409 Conflict");
+        assert_eq!(status(r#"{"name":"가","hosts":["a","b"]}"#), "409 Conflict");
+        assert_eq!(status(r#"{"name":"가","hosts":["a","b","c","a"]}"#), "409 Conflict");
+        assert_eq!(status(r#"{"name":" ","hosts":["a","b","c"]}"#), "400 Bad Request");
+        assert_eq!(status(r#"{"name":"다","hosts":["a","b"]},{"name":"다","hosts":["c"]}"#), "400 Bad Request");
+        assert_eq!(rearrange("{", "{}").unwrap_err().0, "409 Conflict");
+    }
+
+    #[test]
+    fn waits_for_the_whole_body() {
+        assert!(!complete(b"GET / HTTP/1.1\r\nHost: a\r\n"));
+        assert!(complete(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+        assert!(!complete(b"POST / HTTP/1.1\r\ncontent-length: 4\r\n\r\nabc"));
+        assert!(complete(b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd"));
+    }
+
     fn servers(hosts: &[&str]) -> Result<Vec<Workspace>, String> {
         let servers = hosts.iter().map(|h| (h.to_string(), None)).collect();
         Ok(vec![Workspace { name: "기본".into(), servers }])
@@ -769,12 +879,16 @@ mod tests {
     #[test]
     fn rejects_foreign_host_and_writes() {
         let s = Shared::default();
-        let get = |r: &str| respond(&s, "192.168.1.8:8900", None, r).0;
+        let get = |r: &str| respond(&s, "192.168.1.8:8900", None, "/없는/servers.json", r).0;
         assert_eq!(get("GET / HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"), "200 OK");
         assert_eq!(get("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n"), "403 Forbidden");
         assert_eq!(get("POST / HTTP/1.1\r\nhost: 192.168.1.8:8900\r\n\r\n"), "405 Method Not Allowed");
         assert_eq!(get("GET /icon-512.png HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"), "200 OK");
         assert_eq!(get("GET /x HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"), "404 Not Found");
+        let save = |origin: &str| get(&format!("POST /api/layout HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n{origin}\r\n{{}}"));
+        assert_eq!(save(""), "403 Forbidden");
+        assert_eq!(save("Origin: http://evil.example\r\n"), "403 Forbidden");
+        assert_eq!(save("Origin: http://192.168.1.8:8900\r\n"), "500 Internal Server Error"); // 통과했지만 파일이 없다.
         apply_config(&s, servers(&["u@b"]));
         let history = |q: &str| get(&format!("GET /api/history?{q} HTTP/1.1\r\nHost: 192.168.1.8:8900\r\n\r\n"));
         assert_eq!(history("host=u@b&range=5m"), "200 OK");

@@ -55,6 +55,9 @@ header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
 .tab:hover, .sort:hover, .link:hover { color: var(--text); }
 .tab[aria-pressed=true] { background: var(--surface); border-color: var(--line); color: var(--text); font-weight: 600; }
 .tab small { font-weight: 400; margin-left: 6px; }
+/* 지금 주의·위험·문제가 있는 워크스페이스. 떠 있는 점이라 버튼 폭이 움직이지 않는다. */
+.tab.signal { position: relative; }
+.tab.signal::after { content: ""; position: absolute; top: -3px; right: -3px; width: 10px; height: 10px; border-radius: 50%; background: var(--crit); border: 2px solid var(--page); box-sizing: content-box; }
 #themes { gap: 8px; }
 #themes span { width: 1px; height: 18px; background: var(--line); margin: 0 2px; }
 #themes button {
@@ -196,6 +199,30 @@ dialog::backdrop { background: rgb(0 0 0 / .5); }
 .dialog-body { overflow: auto; padding: 0 20px 16px; overscroll-behavior: contain; }
 .dialog-body table { margin: 0; }
 .dialog-body thead th { position: sticky; top: 0; background: var(--surface); padding-top: 12px; box-shadow: 0 1px 0 var(--line); }
+.primary { font: inherit; font-weight: 600; color: var(--surface); background: var(--text); border: 0; border-radius: 7px; padding: 4px 14px; cursor: pointer; }
+.primary:disabled { opacity: .4; cursor: default; }
+.dialog-head button + button { margin-left: 0; }
+
+/* 배치 바꾸기 */
+#arrange { width: min(1240px, calc(100vw - 32px)); }
+#arrange-error { margin-bottom: 10px; }
+#board { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+.col { min-width: 0; min-height: 130px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--page); }
+.col.over { border-color: var(--s1); }
+.col-head { display: flex; gap: 8px; align-items: center; height: 30px; margin-bottom: 6px; }
+.col-head small { margin-left: auto; white-space: nowrap; }
+.col-head input { font: inherit; font-weight: 600; width: 100%; min-width: 0; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; text-overflow: ellipsis; }
+.col-head input:hover { border-color: var(--muted); }
+.units { display: flex; flex-direction: column; gap: 6px; }
+.col.new { display: grid; place-items: center; text-align: center; border-style: dashed; border-color: var(--muted); }
+.unit { display: flex; gap: 8px; align-items: center; min-height: 44px; padding: 4px 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; cursor: grab; user-select: none; -webkit-user-select: none; }
+.unit > div { flex: 1; min-width: 0; line-height: 18px; }
+.unit small { display: block; font-size: 12px; }
+.unit.moving { opacity: .35; }
+.unit.ghost { position: fixed; z-index: 2; pointer-events: none; box-shadow: 0 6px 20px rgb(0 0 0 / .3); }
+.grip { padding: 8px 2px; color: var(--muted); touch-action: none; } /* 손가락으로는 여기를 잡아야 화면이 스크롤되지 않는다. */
+.unit .link { padding: 2px 6px; font-size: 12px; white-space: nowrap; }
+.slot { height: 4px; margin: -5px 0; border-radius: 2px; background: var(--s1); }
 pre { background: var(--page); border-radius: 8px; padding: 12px 14px; overflow-x: auto; font: 13px/1.6 ui-monospace, Menlo, monospace; }
 @media (max-width: 600px) {
   main { padding: 6px; }
@@ -212,7 +239,10 @@ pre { background: var(--page); border-radius: 8px; padding: 12px 14px; overflow-
 <main>
   <header>
     <div id="workspaces" class="group" role="group" aria-label="워크스페이스"></div>
-    <button class="link" id="add">+ 추가</button>
+    <div class="group">
+      <button class="link" id="add">+ 추가</button>
+      <button class="link" id="rearrange">배치</button>
+    </div>
     <div id="tools">
       <div id="ranges" class="group" role="group" aria-label="그래프 기간">
         <button class="tab" data-v="5m">5분</button>
@@ -248,6 +278,14 @@ pre { background: var(--page); border-radius: 8px; padding: 12px 14px; overflow-
     <thead><tr><th>시각</th><th class="num">CPU</th><th class="num">메모리</th><th class="num">수신</th>
       <th class="num">송신</th><th class="num">읽기</th><th class="num">쓰기</th></tr></thead>
     <tbody></tbody></table></div>
+</dialog>
+<dialog id="arrange" aria-labelledby="arrange-title" data-keep>
+  <div class="dialog-head"><h2 id="arrange-title">배치 바꾸기</h2><button class="tab" data-close>취소</button><button class="primary" id="arrange-save">저장</button></div>
+  <div class="dialog-body">
+    <p class="muted">기기를 끌어 옮기세요. 워크스페이스 이름은 눌러서 고칩니다. 위에서 아래 순서가 화면에서는 왼쪽부터의 순서입니다. 키보드로는 기기를 고르고 화살표 키를 누르면 됩니다.</p>
+    <p id="arrange-error" class="alert" role="alert" hidden></p>
+    <div id="board"></div>
+  </div>
 </dialog>
 <dialog id="help" aria-labelledby="help-title">
   <div class="dialog-head"><h2 id="help-title">서버와 워크스페이스 추가</h2><button class="tab" data-close>닫기</button></div>
@@ -473,6 +511,20 @@ function health(st) {
   return age > 15 ? ['bad', `${age}초째 새 데이터 없음`, ''] : ['ok', '연결됨', ''];
 }
 
+/** 지금 주의해야 할 것들의 설명. 서버 패널의 ▲, ✕ 표시와 같은 기준이다. */
+function signals(st) {
+  const [kind, text] = health(st);
+  if (kind === 'bad') return [text];
+  if (kind !== 'ok' || !st.sample) return []; // 다시 접속하는 동안의 옛 값으로는 알리지 않는다.
+  const { cpu, mem, disks, containers } = st.sample;
+  const used = [['CPU', cpu.pct], ['메모리', (mem.total - mem.avail) / mem.total * 100],
+    ...disks.map(d => ['디스크 ' + d.mount, d.used / (d.used + d.avail) * 100])];
+  // 할 일을 마치고 정상 종료한 컨테이너는 목록에는 «중지»로 보이지만 알릴 일은 아니다.
+  const bad = (containers || []).filter(c => !healthy(c) && !c.status.startsWith('Exited (0)'));
+  return [...used.filter(([, p]) => level(p)).map(([what, p]) => `${what} ${levelText(p)}${percent(p)}`),
+    ...(bad.length ? [`컨테이너 ▲ ${bad.length}개 문제`] : [])];
+}
+
 function tile(label, value, note) {
   return el('div', 'card tile', el('h3', 'muted', label),
     el('div', 'figure', el('div', 'value', ...[value].flat()), el('div', 'note', note)));
@@ -676,7 +728,8 @@ function showTable(name, points) {
   $('table').querySelector('.dialog-body').scrollTop = 0;
 }
 document.querySelectorAll('dialog').forEach(d => d.addEventListener('click', e => {
-  if (e.target === d || 'close' in e.target.dataset) d.close(); // 바깥을 눌러도 닫힌다.
+  // 바깥을 눌러도 닫힌다. 고치던 것이 있는 창(data-keep)은 버튼으로만 닫는다.
+  if ((e.target === d && !('keep' in d.dataset)) || 'close' in e.target.dataset) d.close();
 }));
 $('add').onclick = () => $('help').showModal();
 
@@ -689,6 +742,12 @@ function renderTabs() {
   $('workspaces').querySelectorAll('button').forEach((b, i) => {
     const w = layout[i], bad = w.servers.filter(s => health(states.get(s.host))[0] === 'bad').length;
     down += bad;
+    const why = w.servers.flatMap(s => {
+      const st = states.get(s.host), list = signals(st);
+      return list.length ? [`${s.name || st?.sample?.host || s.host}: ${list.join(', ')}`] : [];
+    });
+    b.classList.toggle('signal', why.length > 0);
+    b.title = why.join('\n'); // 점에 마우스를 올리면 이유가 보인다.
     b.lastElementChild.textContent = bad ? `▲ ${bad}대 문제` : `${w.servers.length}대`;
   });
   document.title = (down ? `▲ ${down}대 문제 · ` : '') + '서버 모니터링';
@@ -756,6 +815,159 @@ $('themes').addEventListener('click', e => {
 });
 addEventListener('resize', renderColumns);
 
+/* ---------- 배치 바꾸기 ---------- */
+// 저장을 누르기 전까지는 draft만 고친다. from은 원래 이름이고, 이번에 새로 만든 워크스페이스에는 없다.
+let draft = [], drag = null, serverNames = new Map();
+const draftJson = () => JSON.stringify({ workspaces: draft.filter(w => w.hosts.length).map(w => ({ from: w.from, name: w.name.trim(), hosts: w.hosts })) });
+const refreshSave = () => { $('arrange-save').disabled = draftJson() === draft.before; };
+function arrangeError(text) {
+  $('arrange-error').hidden = !text;
+  $('arrange-error').textContent = text;
+}
+function openArrange() {
+  serverNames = new Map(layout.flatMap(w => w.servers.map(s => [s.host, s.name])));
+  draft = layout.map(w => ({ from: w.name, name: w.name, hosts: w.servers.map(s => s.host) }));
+  draft.before = draftJson();
+  arrangeError('');
+  renderDraft();
+  $('arrange').showModal();
+}
+function renderDraft() {
+  const unit = (host, w) => {
+    const name = serverNames.get(host) || states.get(host)?.sample?.host || host;
+    const split = el('button', 'link', '분리');
+    split.title = '새 워크스페이스로 분리';
+    split.hidden = w.hosts.length < 2;
+    split.onclick = () => moveUnit(host, draft.length, 0);
+    const grip = el('span', 'grip', '⠿');
+    grip.setAttribute('aria-hidden', 'true');
+    const u = el('div', 'unit', grip, el('div', '', el('div', 'line', name), name !== host ? el('small', 'line muted', host) : null), split);
+    u.dataset.host = host;
+    u.tabIndex = 0;
+    u.setAttribute('role', 'group');
+    u.setAttribute('aria-label', `${name}, ${w.name}. 화살표 키로 옮깁니다.`);
+    return u;
+  };
+  $('board').replaceChildren(...draft.map(w => {
+    const title = el('input');
+    title.value = w.name;
+    title.maxLength = 40;
+    title.setAttribute('aria-label', '워크스페이스 이름');
+    title.oninput = () => { w.name = title.value; arrangeError(''); refreshSave(); };
+    return el('section', 'col', el('div', 'col-head', title, el('small', 'muted', `${w.hosts.length}대`)),
+      el('div', 'units', ...w.hosts.map(h => unit(h, w))),
+      w.hosts.length ? null : el('p', 'muted', '비어 있어 저장하면 사라집니다.'));
+  }), el('section', 'col new muted', el('span', '', '여기에 놓으면', el('br'), '새 워크스페이스로 분리됩니다')));
+  refreshSave();
+}
+/** host를 to번째 워크스페이스의 index번째 앞으로 옮긴다. to가 마지막 다음이면 새로 만든다. */
+function moveUnit(host, to, index) {
+  const from = draft.find(w => w.hosts.includes(host)), at = from.hosts.indexOf(host);
+  const created = to === draft.length;
+  if (created) {
+    if (!from.from && from.hosts.length === 1) return;
+    let name = '새 워크스페이스';
+    for (let n = 2; draft.some(w => w.name.trim() === name); n++) name = `새 워크스페이스 ${n}`;
+    draft.push({ name, hosts: [] });
+  }
+  const target = draft[to];
+  from.hosts.splice(at, 1);
+  target.hosts.splice(target === from && index > at ? index - 1 : index, 0, host);
+  const gone = draft.findIndex(w => !w.from && !w.hosts.length);
+  if (gone >= 0) draft.splice(gone, 1);
+  arrangeError('');
+  renderDraft();
+  const column = $('board').children[draft.indexOf(target)];
+  if (created) column.querySelector('input').select();
+  else [...column.querySelectorAll('.unit')].find(u => u.dataset.host === host).focus();
+}
+async function saveArrange() {
+  const used = draft.filter(w => w.hosts.length), names = used.map(w => w.name.trim());
+  const wrong = names.findIndex((n, i) => !n || names.indexOf(n) !== i);
+  if (wrong >= 0) return arrangeError(names[wrong] ? `워크스페이스 이름이 겹칩니다: ${names[wrong]}` : '워크스페이스 이름을 써 주세요.');
+  $('arrange-save').disabled = true;
+  try {
+    const r = await fetch('/api/layout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: draftJson(), signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error(await r.text());
+    // 이름이 바뀌어도 보고 있던 워크스페이스와 골라 둔 열 수를 유지한다.
+    const seen = workspace()?.name, cols = used.map(w => w.from && saved.get('cols:' + w.from));
+    used.forEach((w, i) => {
+      if (!w.from || w.from === names[i]) return;
+      saved.set('cols:' + names[i], cols[i] || '');
+      if (w.from === seen) saved.set('workspace', current = names[i]);
+    });
+    // 패널이 파일을 다시 읽을 때까지(2초) 기다리지 않고 먼저 보여 준다.
+    receiveLayout({ workspaces: used.map((w, i) => ({ name: names[i], servers: w.hosts.map(h => ({ host: h, name: serverNames.get(h) })) })) });
+    $('arrange').close();
+  } catch (e) {
+    arrangeError(e instanceof TypeError || e.name === 'TimeoutError' ? '맥미니의 모니터링 패널이 응답하지 않아 저장하지 못했습니다.' : e.message);
+    refreshSave();
+  }
+}
+/** 놓을 자리: [워크스페이스 순서, 그 안의 순서]. 바깥이면 null. */
+function spotAt(x, y) {
+  const inside = e => { const b = e.getBoundingClientRect(); return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom; };
+  const to = [...$('board').children].findIndex(inside);
+  if (to < 0) return null;
+  const units = [...$('board').children[to].querySelectorAll('.unit')];
+  return [to, units.filter(u => { const b = u.getBoundingClientRect(); return y > b.top + b.height / 2; }).length];
+}
+function endDrag() {
+  if (!drag) return;
+  drag.ghost?.remove();
+  drag.slot.remove();
+  drag.unit.classList.remove('moving');
+  $('board').querySelector('.over')?.classList.remove('over');
+  drag = null;
+}
+$('board').addEventListener('pointerdown', e => {
+  const unit = e.target.closest('.unit');
+  if (!unit || drag || e.button || e.target.closest('button') || (e.pointerType !== 'mouse' && !e.target.closest('.grip'))) return;
+  const b = unit.getBoundingClientRect();
+  drag = { unit, id: e.pointerId, x: e.clientX, y: e.clientY, dx: e.clientX - b.left, dy: e.clientY - b.top, slot: el('div', 'slot') };
+});
+addEventListener('pointermove', e => {
+  if (drag?.id !== e.pointerId) return;
+  if (!drag.ghost) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return; // 누르기만 한 것
+    drag.ghost = drag.unit.cloneNode(true);
+    drag.ghost.classList.add('ghost');
+    drag.ghost.style.width = drag.unit.offsetWidth + 'px';
+    $('arrange').append(drag.ghost);
+    drag.unit.classList.add('moving');
+  }
+  drag.ghost.style.left = e.clientX - drag.dx + 'px';
+  drag.ghost.style.top = e.clientY - drag.dy + 'px';
+  drag.spot = spotAt(e.clientX, e.clientY);
+  $('board').querySelector('.over')?.classList.remove('over');
+  drag.slot.remove();
+  if (!drag.spot) return;
+  const column = $('board').children[drag.spot[0]];
+  column.classList.add('over');
+  column.querySelector('.units')?.insertBefore(drag.slot, column.querySelectorAll('.unit')[drag.spot[1]] || null);
+});
+addEventListener('pointerup', e => {
+  if (drag?.id !== e.pointerId) return;
+  const { spot, ghost, unit } = drag;
+  endDrag();
+  if (ghost && spot) moveUnit(unit.dataset.host, ...spot);
+});
+addEventListener('pointercancel', endDrag);
+$('board').addEventListener('keydown', e => {
+  const host = e.target.dataset.host, step = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
+  if (!host || !step || drag) return;
+  e.preventDefault();
+  const from = draft.findIndex(w => w.hosts.includes(host)), at = draft[from].hosts.indexOf(host), to = from + step[0];
+  if (to < 0) return;
+  if (step[0]) return moveUnit(host, to, Math.min(at, draft[to]?.hosts.length ?? 0));
+  if (at + step[1] >= 0 && at + step[1] < draft[from].hosts.length) moveUnit(host, from, step[1] > 0 ? at + 2 : at - 1);
+});
+// 끄는 도중의 Esc는 끌기만 취소한다.
+$('arrange').addEventListener('cancel', e => { if (drag) { e.preventDefault(); endDrag(); } });
+$('arrange').addEventListener('close', endDrag);
+$('rearrange').onclick = openArrange;
+$('arrange-save').onclick = saveArrange;
+
 /* ---------- 데이터 받기 ---------- */
 let stream = null;
 function connect() {
@@ -768,6 +980,7 @@ function connect() {
     clockAt = performance.now();
     states.set(st.host, st);
     panels.get(st.host)?.receive(st);
+    renderTabs();
   };
   // 끊기면 브라우저가 2초 뒤 스스로 다시 접속한다. 다시 붙으면 layout이 먼저 와서 이 문구를 지운다.
   stream.onerror = () => {
