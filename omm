@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """서버와 워크스페이스를 관리한다. servers.json을 고치면 패널이 2초 안에 스스로 반영한다."""
-import argparse, json, os, plistlib, re, subprocess, sys, time
+import argparse, functools, json, os, plistlib, re, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
 CONFIG = os.path.join(ROOT, "servers.json")
-TARGET = "x86_64-unknown-linux-musl"
+TARGETS = {"Linux x86_64": "x86_64-unknown-linux-musl", "Linux aarch64": "aarch64-unknown-linux-musl"}
 OUT = "/Volumes/Backups/insights-video-maker/build/oh-my-monitoring/target"
-BINARY = f"{OUT}/{TARGET}/release/omm-agent"
 THIS_MAC = "localhost"  # 패널이 도는 이 맥 자신. SSH 없이 launchd 서비스로 설치한다.
 # 돌고 있는 파일은 덮어쓸 수 없으므로 새 이름으로 올린 뒤 바꿔 넣는다.
 UPLOAD = ("mkdir -p ~/.local/bin && cat > ~/.local/bin/omm-agent.new && chmod 755 ~/.local/bin/omm-agent.new"
@@ -64,12 +63,27 @@ def ssh(host, command, **kw):
                           capture_output=True, timeout=60, **kw)
 
 
+@functools.cache
+def target(host):
+    """서버에 맞는 빌드 대상과, 설치할 수 없으면 그 이유를 돌려준다."""
+    try:
+        r = ssh(host, "uname -sm")
+    except subprocess.TimeoutExpired:
+        return None, "서버가 60초 안에 응답하지 않았습니다."
+    kind = r.stdout.decode().strip()
+    if r.returncode:
+        return None, "SSH로 접속하지 못했습니다: " + r.stderr.decode().strip()
+    if kind not in TARGETS:
+        return None, f"지원하지 않는 서버입니다({kind}). {', '.join(TARGETS)}만 됩니다."
+    return TARGETS[kind], None
+
+
 def build(hosts):
     cargo = [os.path.join(ROOT, "cargo.sh"), "build", "--release", "-p", "omm-agent"]
     if THIS_MAC in hosts:
         subprocess.run(cargo, check=True)
-    if set(hosts) - {THIS_MAC}:
-        subprocess.run(cargo + ["--target", TARGET], check=True)
+    for t in sorted({target(h)[0] for h in hosts if h != THIS_MAC} - {None}):
+        subprocess.run(cargo + ["--target", t], check=True)
 
 
 def install_this_mac():
@@ -104,14 +118,11 @@ def install(host):
     """에이전트를 올려 값이 나오는지 확인하고 서비스로 등록한다. 문제가 있으면 이유를 돌려준다."""
     if host == THIS_MAC:
         return install_this_mac()
+    kind, error = target(host)
+    if error:
+        return error
     try:
-        r = ssh(host, "uname -sm")
-        kind = r.stdout.decode().strip()
-        if r.returncode:
-            return "SSH로 접속하지 못했습니다: " + r.stderr.decode().strip()
-        if kind != "Linux x86_64":
-            return f"지원하지 않는 서버입니다({kind}). Linux x86_64만 됩니다."
-        with open(BINARY, "rb") as f:
+        with open(f"{OUT}/{kind}/release/omm-agent", "rb") as f:
             r = ssh(host, UPLOAD, stdin=f)
         if r.returncode:
             return "에이전트를 올리지 못했습니다: " + r.stderr.decode().strip()

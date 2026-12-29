@@ -30,7 +30,7 @@
 
 ## 필요한 것
 
-- 서버: Linux x86_64, systemd. `~/.ssh/config`에 등록돼 비밀번호 없이 접속돼야 합니다.
+- 서버: Linux x86_64 또는 aarch64, systemd. `~/.ssh/config`에 등록돼 비밀번호 없이 접속돼야 합니다.
 - 맥: Rust(rustup), Python 3
 
 > [!NOTE]
